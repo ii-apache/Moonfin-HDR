@@ -142,7 +142,17 @@ if sudo grep -q '^Session=' "$AUTO"; then
 else
   stop "no Session= line in $AUTO (nothing changed there)"
 fi
-sudo grep -E '^(User|Session)=' "$AUTO"
+# /etc/plasmalogin.conf is read after plasmalogin.conf.d and wins, so a
+# Session= line there (System Settings > Login Screen writes one) must point
+# at LSBox TV too, or the box keeps starting Bigscreen.
+MAIN=/etc/plasmalogin.conf
+if [ "$AUTO" != "$MAIN" ] && sudo grep -qE '^Session=' "$MAIN" 2>/dev/null && \
+   ! sudo grep -qE "^Session=lsbox-tv(\.desktop)?$" "$MAIN"; then
+  [ -e "$MAIN.lsbox-bak" ] || sudo cp -a "$MAIN" "$MAIN.lsbox-bak"
+  sudo sed -i "s|^Session=.*|Session=lsbox-tv.desktop|" "$MAIN"
+  echo "$MAIN also points at LSBox TV now (backup: $MAIN.lsbox-bak)"
+fi
+sudo grep -HE '^(User|Session)=' "$AUTO" "$MAIN" 2>/dev/null
 echo
 echo "Boot time before this change (the next boot will be shorter):"
 systemd-analyze 2>/dev/null | head -1

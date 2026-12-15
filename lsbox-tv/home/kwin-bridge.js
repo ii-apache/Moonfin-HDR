@@ -38,9 +38,10 @@ function selfWindow() {
     return null;
 }
 
+function isVideo(w) { return !!w && String(w.resourceClass || "").toLowerCase() === "moonfin-video"; }
+
 function isApp(w) {
-    return !!w && w.normalWindow && !w.skipTaskbar && w.pid !== SELF_PID &&
-        String(w.resourceClass || "").toLowerCase() !== "moonfin-video";
+    return !!w && w.normalWindow && !w.skipTaskbar && w.pid !== SELF_PID && !isVideo(w);
 }
 
 function goHome() {
@@ -69,7 +70,8 @@ workspace.windowActivated.connect(function (w) {
         if (lastActive && lastActive !== w) workspace.activeWindow = lastActive;
         return;
     }
-    if (w) lastActive = w;
+    // Moonfin's video layer is never "the app you were in".
+    if (w && !isVideo(w)) lastActive = w;
     if (isApp(w)) {
         const me = selfWindow();
         if (me && !me.minimized) me.minimized = true;
@@ -85,8 +87,15 @@ workspace.windowAdded.connect(function (w) {
 });
 workspace.windowRemoved.connect(function (w) {
     if (isOverlay(w)) return;
+    if (w === lastActive) lastActive = null;
     // Leaving an app (it quit or crashed) returns to Home, like Apple TV.
-    if (w === lastActive && isApp(w)) { lastActive = null; goHome(); }
+    // KWin may hand focus to a leftover window first (Moonfin's video layer,
+    // or nothing at all), so check what is in front now rather than trusting
+    // which window closed: only another real app keeps Home hidden.
+    if (isApp(w) || isVideo(w)) {
+        const a = workspace.activeWindow;
+        if (!a || a === w || !isApp(a)) goHome();
+    }
     push(w);
 });
 

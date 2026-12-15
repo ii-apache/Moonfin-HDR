@@ -13,6 +13,10 @@ if [ -n "$AUTO" ] && [ -e "$AUTO.lsbox-bak" ]; then
   sudo cp -a "$AUTO.lsbox-bak" "$AUTO" && sudo rm -f "$AUTO.lsbox-bak"
   echo "autologin restored:"; sudo grep -E '^(User|Session)=' "$AUTO"
 fi
+if [ -e /etc/plasmalogin.conf.lsbox-bak ]; then
+  sudo cp -a /etc/plasmalogin.conf.lsbox-bak /etc/plasmalogin.conf && sudo rm -f /etc/plasmalogin.conf.lsbox-bak
+  echo "/etc/plasmalogin.conf restored"
+fi
 astv systemctl --user disable lsbox-home.service 2>/dev/null
 sudo rm -f "$TVHOME/.config/systemd/user/lsbox-home.service" \
   "$TVHOME/.config/systemd/user/plasma-plasmashell.service.d/lsbox.conf"

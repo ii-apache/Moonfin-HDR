@@ -36,7 +36,7 @@ sys.path.insert(0, HERE)  # python3 -I drops the script folder from the path
 
 from PySide6.QtCore import (SLOT, ClassInfo, Property, QEvent, QObject, QSize, Qt,  # noqa: E402
                             QTimer, QUrl, Signal, Slot)
-from PySide6.QtDBus import (QDBusConnection, QDBusInterface, QDBusMessage,  # noqa: E402
+from PySide6.QtDBus import (QDBus, QDBusConnection, QDBusInterface, QDBusMessage,  # noqa: E402
                             QDBusServiceWatcher)
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QImage, QKeyEvent, QPixmap  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
@@ -594,7 +594,9 @@ class Home(QObject):
         if not iface.isValid():
             return None
         if asynchronous:
-            iface.asyncCall(method, *args)
+            # Fire and forget. PySide6's asyncCall() takes only the method name,
+            # so arguments go through callWithArgumentList in NoBlock mode.
+            iface.callWithArgumentList(QDBus.CallMode.NoBlock, method, list(args))
             return None
         r = iface.call(method, *args)
         return r.arguments()[0] if r.type() == QDBusMessage.ReplyMessage and r.arguments() else None
@@ -1116,8 +1118,13 @@ class Home(QObject):
 
     @Slot()
     def feedback(self):
+        # Called on every arrow press before focus moves: it must never throw,
+        # or the key handler stops and the remote can't move around.
         if self.settings_.get("rumble"):
-            self._inputhandler("sendSdlControllerRumble", 0, 9000, 18, asynchronous=True)
+            try:
+                self._inputhandler("sendSdlControllerRumble", 0, 9000, 18, asynchronous=True)
+            except Exception as e:  # noqa: BLE001
+                log("rumble failed:", e)
         # Never click while anything is playing or paused: a sound could take
         # the HDMI audio device away from Moonfin's passthrough.
         if self.click and self.settings_.get("sounds") and not self._np.get("active"):

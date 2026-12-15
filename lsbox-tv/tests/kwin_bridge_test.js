@@ -90,4 +90,34 @@ shortcut.fn();
 assert.strictEqual(workspace.activeWindow, home, "Home key picks the home window, not the overlay");
 remove(overlay);
 assert.strictEqual(workspace.activeWindow, home, "overlay closing changes nothing");
+
+// Moonfin quits and KWin hands focus to its leftover video layer first:
+// still back to Home, not a black screen.
+const moon3 = win("org.moonfin.linux", 100);
+add(moon3);
+const video3 = win("moonfin-video", 100);
+add(video3);
+assert.strictEqual(home.minimized, true);
+wins.splice(wins.indexOf(moon3), 1);
+workspace.activeWindow = video3;       // KWin's choice after the close
+workspace.windowRemoved.emit(moon3);
+assert.strictEqual(workspace.activeWindow, home, "Moonfin quitting returns home even if the video layer got focus");
+assert.strictEqual(home.minimized, false);
+remove(video3);
+assert.strictEqual(workspace.activeWindow, home);
+
+// Moonfin quits and KWin leaves nothing focused.
+const moon4 = win("org.moonfin.linux", 100);
+add(moon4);
+workspace._active = null;
+remove(moon4);
+assert.strictEqual(workspace.activeWindow, home, "app quitting with no focus left returns home");
+assert.strictEqual(home.minimized, false);
+
+// Closing one app while another app is in front stays in that app.
+const a1 = win("steam", 7); add(a1);
+const a2 = win("spotify", 8); add(a2);
+assert.strictEqual(workspace.activeWindow, a2);
+remove(a1);
+assert.strictEqual(workspace.activeWindow, a2, "a background app closing does not pull Home forward");
 console.log("kwin bridge: all checks passed");
