@@ -1724,10 +1724,16 @@ class UserPreferences extends ChangeNotifier {
   );
 
   /// Phones and desktops keep their own keyboard by default, every TV starts
-  /// on Docked.
+  /// on Docked. Linux starts on Docked too: the style only applies in the TV
+  /// layout, which on Linux means a TV box driven by a remote, and the system
+  /// keyboard there (KDE's) sends Backspace as a key the app reads as Back.
+  /// This default is also what the screens before sign-in use, since the
+  /// stored choice is kept per user.
   static final keyboardStyle = EnumPreference(
     key: 'pref_keyboard_style',
-    defaultValue: PlatformDetection.useMobileUi || PlatformDetection.isDesktop
+    defaultValue:
+        PlatformDetection.useMobileUi ||
+            (PlatformDetection.isDesktop && !PlatformDetection.isLinux)
         ? KeyboardStyle.native
         : KeyboardStyle.docked,
     values: KeyboardStyle.values,
