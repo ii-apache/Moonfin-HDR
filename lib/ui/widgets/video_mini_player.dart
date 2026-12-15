@@ -90,8 +90,12 @@ class VideoMiniPlayerController {
 
   /// The backend whose native HDR window this controller may present, on
   /// Windows only.
+  ///
+  /// Not on Linux: mpv's window there is a full-screen toplevel that can't be
+  /// moved into the thumbnail, so the mini player stays on the texture.
   MediaKitPlayerBackend? get hdrBackend =>
       PlatformDetection.supportsNativeHdrWindow &&
+          PlatformDetection.isWindows &&
           GetIt.instance.isRegistered<MediaKitPlayerBackend>()
       ? GetIt.instance<MediaKitPlayerBackend>()
       : null;
@@ -1093,12 +1097,23 @@ class VideoMiniPlayerHoleClip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!PlatformDetection.isWindows) return child;
+    if (!PlatformDetection.isWindows && !PlatformDetection.isLinux) {
+      return child;
+    }
     final controller = VideoMiniPlayerController.instance;
+    // Linux keeps the mini player on the texture, so [hdrBackend] is null
+    // there, but the full player's window still sits behind the backdrop.
+    final backend = PlatformDetection.isLinux
+        ? (PlatformDetection.supportsNativeHdrWindow &&
+                  GetIt.instance.isRegistered<MediaKitPlayerBackend>()
+              ? GetIt.instance<MediaKitPlayerBackend>()
+              : null)
+        : controller.hdrBackend;
+    if (backend == null && PlatformDetection.isLinux) return child;
     return _HoleClipPath(
       clipper: _HoleClipper(
         hole: controller.hdrHole,
-        windowOwner: controller.hdrBackend?.hdrOutput.window.claimedBy,
+        windowOwner: backend?.hdrOutput.window.claimedBy,
       ),
       child: child,
     );

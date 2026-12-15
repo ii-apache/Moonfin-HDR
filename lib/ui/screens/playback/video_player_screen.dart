@@ -2803,7 +2803,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     });
   }
 
+  /// Linux box trace for the remote and the controls, read with journalctl.
+  void _osdTrace(String message) {
+    if (PlatformDetection.isLinux) debugPrint('osd: $message');
+  }
+
   Future<void> _exitPlayback() async {
+    _osdTrace(
+      'exit playback from ${StackTrace.current.toString().split('\n').skip(1).take(3).map((l) => l.trim()).join(' <- ')}',
+    );
     if (_isStopping) return;
     setState(() {
       _isStopping = true;
@@ -2821,6 +2829,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       }
     }
     await _restoreSystemUiForExit();
+    await _releaseLinuxVideoWindowBeforeLeaving(pause: true);
     if (mounted) {
       _dismissTopOverlayRouteIfAny();
       setState(() {
@@ -2832,6 +2841,35 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       });
     }
     unawaited(_manager.stop(userInitiated: false));
+  }
+
+  /// Linux: hands mpv's own video window back while it is still on screen.
+  ///
+  /// Left to dispose, the release runs after the screen below has covered
+  /// mpv's window. KWin stops sending frame callbacks to a covered window,
+  /// so mpv's Vulkan present blocks while the vo swap tears the swapchain
+  /// down, and the Nvidia driver stalls the GPU for seconds (Xid 109 CTX
+  /// SWITCH TIMEOUT on mpv's vo thread). Releasing first, with the frame
+  /// still pausing, lets the swap finish against a visible window. Dispose's
+  /// own release is then a no-op, since this screen is no longer the
+  /// presenter.
+  Future<void> _releaseLinuxVideoWindowBeforeLeaving({
+    required bool pause,
+  }) async {
+    final hdrBackend = _hdrBackend;
+    if (!PlatformDetection.isLinux ||
+        hdrBackend == null ||
+        !hdrBackend.hdrOutput.isEngaged) {
+      return;
+    }
+    try {
+      if (pause) await _manager.pause();
+      await hdrBackend
+          .releaseNativeHdrPresenter(this)
+          .timeout(const Duration(seconds: 3));
+    } catch (error) {
+      debugPrint('hdr_video: early release failed: $error');
+    }
   }
 
   /// Shrinks the player into the bar along the bottom of the app. Playback
@@ -2948,6 +2986,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             : const Duration(seconds: 5));
     _hideTimer = Timer(hideDelay, () {
       if (!mounted) return;
+      _osdTrace(
+        'hide timer: covered=$_routeCovered playing=${_state.isPlaying} '
+        'pausedCard=$_hasPausedDescriptionCard visible=$_controlsVisible',
+      );
       // Closing a dialog gives focus back to the button that opened it, so the
       // controls stay up while one is open.
       if (_routeCovered) {
@@ -3541,6 +3583,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    _osdTrace(
+      'key ${event.runtimeType} ${event.logicalKey.debugName} '
+      'physical=${event.physicalKey.debugName} tv=${PlatformDetection.isTV} '
+      'visible=$_controlsVisible preroll=$_isCurrentPreroll '
+      'focus=${FocusManager.instance.primaryFocus?.debugLabel}',
+    );
     if (_isCurrentPreroll) {
       if (_routeCovered && _cinemaSkip.enabled) return KeyEventResult.ignored;
       // A desktop keyboard uses the regular Escape and dismiss shortcuts.
@@ -4024,6 +4072,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     return PopScope(
       canPop: _readyToPop,
       onPopInvokedWithResult: (didPop, _) {
+        _osdTrace(
+          'pop invoked didPop=$didPop ready=$_readyToPop visible=$_controlsVisible',
+        );
         if (didPop) return;
         if (_isBackNavigationSuppressed()) {
           return;
@@ -4123,6 +4174,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                               : Colors.black,
                         ),
                       ),
+                      // Linux: a frame with nothing painted reaches the GTK
+                      // embedder as zero layers, and it then keeps showing
+                      // the last frame it had. With the video behind a
+                      // see-through window that froze the controls on screen
+                      // after they hid. One near-invisible pixel keeps every
+                      // frame non-empty.
+                      if (PlatformDetection.isLinux &&
+                          HdrComposition.videoBehindFlutter &&
+                          _videoShowsThrough)
+                        const Positioned(
+                          left: 0,
+                          top: 0,
+                          width: 1,
+                          height: 1,
+                          child: IgnorePointer(
+                            child: ColoredBox(color: Color(0x01000000)),
+                          ),
+                        ),
                       _buildVideoSurface(),
                       if (PlatformDetection.isWeb)
                         const Positioned.fill(
