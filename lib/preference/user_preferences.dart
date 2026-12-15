@@ -15,7 +15,10 @@ import '../util/device_performance.dart';
 import '../util/idiom/app_ui_idiom.dart';
 import '../util/language_matching.dart';
 import '../util/platform_detection.dart';
+import '../preview/preview_mode.dart';
+import 'home_rows.dart';
 import 'home_section_config.dart';
+import 'media_bar_style.dart';
 import 'preference_constants.dart';
 import 'seerr_row_config.dart';
 
@@ -32,14 +35,8 @@ class UserPreferences extends ChangeNotifier {
   static const mediaBarModeBanner = 'banner';
   static const mediaBarModeAya = 'aya';
   static const mediaBarModeOff = 'off';
-  static const mediaBarModeValues = <String>{
-    mediaBarModeMoonfin,
-    mediaBarModeMakd,
-    mediaBarModeBookshelf,
-    mediaBarModeGallery,
-    mediaBarModeBanner,
-    mediaBarModeAya,
-    mediaBarModeOff,
+  static final mediaBarModeValues = {
+    for (final style in MediaBarStyle.values) style.name,
   };
 
   static const seasonalNone = 'none';
@@ -115,8 +112,8 @@ class UserPreferences extends ChangeNotifier {
   ];
 
   // Where the bar draws its titles from. Every source still passes through the
-  // library, collection, content type and genre filters, and still picks its
-  // slides at random out of what comes back.
+  // library, collection, content type and genre filters. Random shuffles what
+  // comes back, and the others take the newest from each library in turn.
   static const mediaBarSourceRandom = 'random';
   static const mediaBarSourceRecentlyAdded = 'recentlyAdded';
   static const mediaBarSourceRecentlyReleased = 'recentlyReleased';
@@ -128,6 +125,23 @@ class UserPreferences extends ChangeNotifier {
     mediaBarSourceRecentlyAdded,
     mediaBarSourceRecentlyReleased,
     mediaBarSourceNewReleases,
+  };
+
+  // Display order applied to the selected media bar slides after the source
+  // chooses them. 'default' leaves the source's own order untouched.
+  static const mediaBarSortDefault = 'default';
+  static const mediaBarSortRandom = 'random';
+  static const mediaBarSortDateAddedDesc = 'dateAddedDesc';
+  static const mediaBarSortDateAddedAsc = 'dateAddedAsc';
+  static const mediaBarSortReleaseDateDesc = 'releaseDateDesc';
+  static const mediaBarSortReleaseDateAsc = 'releaseDateAsc';
+  static const mediaBarSortOrderValues = <String>{
+    mediaBarSortDefault,
+    mediaBarSortRandom,
+    mediaBarSortDateAddedDesc,
+    mediaBarSortDateAddedAsc,
+    mediaBarSortReleaseDateDesc,
+    mediaBarSortReleaseDateAsc,
   };
 
   // What a focused home card plays. episodePreviewEnabled says whether it
@@ -154,15 +168,87 @@ class UserPreferences extends ChangeNotifier {
 
   UserPreferences(this._store) {
     _adoptNewlyScopedPreferences();
+    _migrateHomeRows();
     _repairMediaBarContentType();
     _repairMediaBarSourceType();
     _migrateDefaultAudioLanguagePreference();
     _migrateSeerrPreferenceKeys();
+    _migrateThemeMediaBarLayout();
     _migrateSeerrRowsVisibility();
     _enforceMediaQueuingAlwaysOn();
     _seedClockFormatFromSystem();
     _migrateScreensaverPreferences();
     _migrateSystemImePreference();
+    _skipTvDownloadCarryOnFreshInstall();
+    seedHideDescriptionTogglesFromLegacy();
+  }
+
+  // Android TV's download opt-in was once a switch of its own, kept on the
+  // device. Every Core device has been sending the synced TV button list
+  // without Download in it since July, so each account carries the old
+  // switch into that list once, after its first sync on this version. The
+  // switch is kept until every account stored on the device has done that.
+  static const _legacyTvOfflineDownloadsKey = 'tv_offline_downloads';
+  static final _tvDownloadOptInCarried = Preference(
+    key: 'tv_download_opt_in_carried',
+    defaultValue: false,
+  );
+  static final _tvDownloadCarryDone = Preference(
+    key: 'tv_download_opt_in_carry_done',
+    defaultValue: false,
+  );
+
+  // A device with no account yet has no old switch to carry.
+  void _skipTvDownloadCarryOnFreshInstall() {
+    if (_store.containsKey(_legacyTvOfflineDownloadsKey) ||
+        _activeProfileScopeSuffix() != null) {
+      return;
+    }
+    _store.set(_tvDownloadCarryDone, true);
+  }
+
+  /// Whether this account's TV button list alone decides the download
+  /// actions. Until the account has carried the old switch over, the switch
+  /// has to be on too.
+  bool get tvDownloadListDecides =>
+      get(_tvDownloadCarryDone) ||
+      get(_tvDownloadOptInCarried) ||
+      _store.getBool(_legacyTvOfflineDownloadsKey) == true;
+
+  /// Carries the old TV download switch into the active account's button
+  /// list, once, after the server's settings have been applied or found
+  /// absent. [storedScopes] are the server and user pairs stored on the
+  /// device, and the switch goes once all of them are done. True when the
+  /// list was written and should go back to the server.
+  Future<bool> carryTvDownloadOptIn(Iterable<String> storedScopes) async {
+    if (!PlatformDetection.isTV ||
+        _activeProfileScopeSuffix() == null ||
+        get(_tvDownloadCarryDone) ||
+        get(_tvDownloadOptInCarried)) {
+      return false;
+    }
+    final optedIn = _store.getBool(_legacyTvOfflineDownloadsKey) == true;
+    final ids = get(hiddenDetailButtonsTv)
+        .split(',')
+        .where((id) => id.isNotEmpty && id != 'download')
+        .toList();
+    // Opted in with nothing stored would leave the default, which hides it.
+    final write =
+        !optedIn ||
+        !containsPreference(hiddenDetailButtonsTv, scopedOnly: true);
+    if (write) {
+      if (!optedIn) ids.add('download');
+      await set(hiddenDetailButtonsTv, ids.join(','));
+    }
+    await set(_tvDownloadOptInCarried, true);
+    if (storedScopes.every(
+      (scope) =>
+          _store.getBool('${_tvDownloadOptInCarried.key}_$scope') == true,
+    )) {
+      await _store.set(_tvDownloadCarryDone, true);
+      await _store.remove(_legacyTvOfflineDownloadsKey);
+    }
+    return write;
   }
 
   // Carry over the pre-rename jellyseerr* preference keys to their seerr* names.
@@ -175,6 +261,12 @@ class UserPreferences extends ChangeNotifier {
       _setIfMissing(seerrBlockNsfw, value);
     }
   }
+
+  // The media bar's tree used to share the screens layout switch. Its value
+  // is stored even when off, so turning the screens layout on later can't
+  // carry over at the next launch.
+  void _migrateThemeMediaBarLayout() =>
+      _setIfMissing(themeMediaBarLayout, get(themeScreenLayouts));
 
   // The global "Display Seerr Discovery Rows" toggle (default off) was removed.
   // Seerr rows now show whenever any Seerr row category is enabled. Preserve the
@@ -347,6 +439,20 @@ class UserPreferences extends ChangeNotifier {
     if (_store.get(legacy)) _store.set(style, KeyboardStyle.native);
   }
 
+  /// Carries the old single switch into the Movie and Episode toggles that
+  /// replaced it, unless they were already set.
+  void seedHideDescriptionTogglesFromLegacy() {
+    if (!get(hideDetailsMediaDescription)) return;
+    for (final pref in [
+      hideDetailsMediaDescriptionMovie,
+      hideDetailsMediaDescriptionEpisode,
+    ]) {
+      if (!containsPreference(pref)) {
+        _store.set(getEffectivePreference(pref), true);
+      }
+    }
+  }
+
   // On first run, default the 12h/24h clock to the device's locale so users in
   // 24h regions aren't stuck on 12h. Runs once; an explicit choice is kept.
   void _seedClockFormatFromSystem() {
@@ -369,7 +475,15 @@ class UserPreferences extends ChangeNotifier {
   ///   default), replace it with the server's SubtitleLanguagePreference.
   /// - SubtitleMode: if the local pref has never been explicitly stored (empty
   ///   default), convert it to the closest Moonfin subtitle mode.
-  void initLanguagePrefs(UserConfiguration config) {
+  void initLanguagePrefs(
+    UserConfiguration config, {
+    String? expectedProfileScope,
+  }) {
+    final activeScope = _activeProfileScopeSuffix();
+    if (expectedProfileScope != null && expectedProfileScope != activeScope) {
+      return;
+    }
+
     final sysIso3 = toIso3Language(
       normalizeLanguage(ui.PlatformDispatcher.instance.locale.languageCode),
     );
@@ -399,7 +513,34 @@ class UserPreferences extends ChangeNotifier {
       };
       _setIfMissing(subtitleMode, mode);
     }
+
+    if (activeScope != null) {
+      seedHideWatchedFromServer(config, expectedProfileScope: activeScope);
+    }
   }
+
+  void seedHideWatchedFromServer(
+    UserConfiguration config, {
+    String? expectedProfileScope,
+  }) {
+    final activeScope = _activeProfileScopeSuffix();
+    if (expectedProfileScope != null && expectedProfileScope != activeScope) {
+      return;
+    }
+    if (!containsPreference(hideWatchedInRecentRows, scopedOnly: true) &&
+        config.hidePlayedInLatest) {
+      final scoped = _scopedPreference(hideWatchedInRecentRows);
+      if (scoped != null) {
+        _store.set(scoped, true);
+        notifyListeners();
+      } else if (expectedProfileScope == null) {
+        _store.set(hideWatchedInRecentRows, true);
+        notifyListeners();
+      }
+    }
+  }
+
+  String? activeProfileScopeSuffix() => _activeProfileScopeSuffix();
 
   String? _activeProfileScopeSuffix() {
     final serverId = (_store.getString(_lastServerIdPreferenceKey) ?? '')
@@ -427,12 +568,21 @@ class UserPreferences extends ChangeNotifier {
     'smart_downloads_applied_keep_ready',
     // Per account but never synced: the profile this device syncs with.
     'pref_plugin_sync_profile',
+    // Per account but never synced: what a theme's layout replaced.
+    'pref_theme_layout_snapshot',
+    'pref_theme_screen_layouts',
+    'pref_theme_media_bar_layout',
+    // Per account but never synced: Mine or Everyone on the Recordings
+    // screen, which only means something for that user on that server.
+    'pref_livetv_recordings_scope',
     // Newly synced settings. Anything that goes to the server profile has to be stored
     // per server and user, or one server's value is read back on the next.
     'all_genres_image_type',
     'ass_enabled',
     'audio_night_mode',
     'confirm_exit',
+    'controlsHideDelay',
+    'hdrControlsDimming',
     'defaultFavoritesFilter',
     'detailButtonOrderDesktop',
     'detailButtonOrderMobile',
@@ -452,6 +602,9 @@ class UserPreferences extends ChangeNotifier {
     'hiddenDetailButtonsDesktop',
     'hiddenDetailButtonsMobile',
     'hiddenDetailButtonsTv',
+    // Per account but never synced: whether the old TV download switch was
+    // carried into this account's button list.
+    'tv_download_opt_in_carried',
     'hiddenDetailMetadataDesktop',
     'hiddenDetailMetadataMobile',
     'hiddenDetailMetadataTv',
@@ -466,7 +619,6 @@ class UserPreferences extends ChangeNotifier {
     'imdb_most_popular_tv_shows_enabled',
     'imdb_top_250_movies_enabled',
     'imdb_top_250_tv_shows_enabled',
-    'imdb_top_english_movies_enabled',
     'live_tv_channel_sort_by',
     'live_tv_last_channel_id',
     'music_playback_time_display',
@@ -509,6 +661,7 @@ class UserPreferences extends ChangeNotifier {
     'pref_screensaver_component',
     'pref_screensaver_content_type',
     'pref_screensaver_dimming',
+    'pref_screensaver_during_audio',
     'pref_screensaver_enabled',
     'pref_screensaver_excluded_genres',
     'pref_screensaver_library_ids',
@@ -521,12 +674,16 @@ class UserPreferences extends ChangeNotifier {
     'pref_screensaver_timeout',
     'pref_seerr_rows_sort_by',
     'pref_seerr_rows_sort_order',
+    'pref_sleep_after_idle',
     'pref_studios_row_selected_ids',
     'pref_studios_row_sort_by',
     'pref_studios_row_sort_order',
     'pref_syncplay_enabled',
     'pref_tmdb_rows_sort_by',
     'pref_tmdb_rows_sort_order',
+    'pref_watch_party_alerts',
+    'pref_watch_party_chat_overlay',
+    'pref_watch_party_service',
     'showChapterMarkers',
     'showDescriptionOnPause',
     'since_you_watched_1_enabled',
@@ -555,17 +712,28 @@ class UserPreferences extends ChangeNotifier {
     'hidden_next_up_series',
     'pref_recommendation_system_source',
     'pref_detail_screen_style',
+    'pref_detail_original_title_mode',
+    'pref_library_original_title_mode',
     'pref_library_style',
     'pref_book_library_style',
     'pref_music_library_style',
     'pref_detail_expanded_tabs',
     'pref_detail_show_technical_details',
+    'pref_detail_show_full_date',
     'pref_detail_trailers_external',
     'pref_hide_details_media_description',
+    'pref_hide_details_media_description_movie',
+    'pref_hide_details_media_description_show',
+    'pref_hide_details_media_description_season',
+    'pref_hide_details_media_description_episode',
+    'pref_hide_details_media_description_box_set',
     'pref_detail_use_series_thumbnails',
+    'pref_minimalist_episode_details',
     'pref_hide_home_media_description',
     'pref_hide_home_watch_progress',
     'pref_hide_home_unwatched_count',
+    'pref_hide_library_watch_progress',
+    'pref_hide_library_unwatched_count',
     'pref_display_audio_rows',
     'pref_display_since_you_watched_rows',
     'pref_since_you_watched_source',
@@ -632,6 +800,12 @@ class UserPreferences extends ChangeNotifier {
     'subtitles_text_stroke_color',
     'subtitles_text_size',
     'subtitles_offset_position',
+    'subtitles_stroke_width',
+    'subtitles_shadow',
+    'subtitles_shadow_intensity',
+    'subtitles_shadow_offset',
+    'subtitles_shadow_blur',
+    'subtitles_font',
     'secondary_subtitle_size_adjustment',
     'secondary_subtitle_offset_adjustment',
     'secondary_subtitle_text_color',
@@ -648,23 +822,33 @@ class UserPreferences extends ChangeNotifier {
     'prefer_sdh_subtitles',
     'prefer_text_subtitles',
     'prefer_external_subtitles',
+    'pref_rewind_subtitles',
+    'pref_quick_subtitle_toggle',
+    'pref_quick_subtitle_toggle_toast',
     'app_theme_id',
     'pref_custom_theme_id',
     'pref_glass_quality',
     'pref_oled_mode',
     'pref_kids_mode',
+    'pref_kids_mode_show_ids',
+    'pref_kids_mode_movie_ids',
+    'pref_kids_mode_game_ids',
+    'pref_kids_mode_grown_ups',
     // The other half of parental controls, kept beside Kids Mode because the
     // two get set together and have the same reason to be scoped.
     'blocked_ratings',
     'blocked_series_ids',
     'pref_navbar_position',
     'pref_bottom_navbar_style',
+    'pref_top_navbar_style',
+    'pref_sidebar_style',
     'pref_bottom_navbar_tabs',
     'focus_color',
     'pref_watched_indicator_behavior',
     'pref_show_poster_labels',
     'pref_card_focus_expansion',
     'pref_home_rows_style',
+    'pref_home_rows',
     'pref_modern_home_rows_padding',
     'pref_classic_home_rows_padding',
     'pref_modern_cards_my_media',
@@ -693,7 +877,9 @@ class UserPreferences extends ChangeNotifier {
     'pref_merge_continue_watching_next_up',
     'pref_next_up_max_days',
     'enable_multi_server_libraries',
+    'merge_libraries_by_type',
     'pref_merge_recent_rows_by_type',
+    'pref_hide_watched_in_recent_rows',
     'seasonal_surprise',
     'seasonal_density',
     'seasonal_follower',
@@ -706,8 +892,13 @@ class UserPreferences extends ChangeNotifier {
     'mediaBarContentType',
     'mediaBarSourceType',
     'mediaBarItemCount',
+    'mediaBarSortOrder',
     'mediaBarNewReleaseBanner',
     'mediaBarNewReleaseDays',
+    'mediaBarNewReleaseKinds',
+    'mediaBarNewMovieDays',
+    'mediaBarNewMovieDetail',
+    'mediaBarFollowedFirst',
     'mediaBarOverlayOpacity',
     'mediaBarOverlayColor',
     'navbarOpacity',
@@ -739,6 +930,8 @@ class UserPreferences extends ChangeNotifier {
     'pref_home_backdrop_style',
     'pref_show_details_backdrop',
     'pref_details_backdrop_size',
+    'pref_details_backdrop_shuffle',
+    'pref_details_backdrop_interval_ms',
     'detailsBackgroundBlurAmount',
     'browsingBackgroundBlurAmount',
     'enableAdditionalRatings',
@@ -747,6 +940,7 @@ class UserPreferences extends ChangeNotifier {
     'showRatingBadges',
     'enableEpisodeRatings',
     'pref_personal_rating_style',
+    'pref_personal_rating_intervals',
     'tmdbApiKey',
     'seerrBlockNsfw',
     'seerrShowMissingCollectionItems',
@@ -861,6 +1055,30 @@ class UserPreferences extends ChangeNotifier {
   }
 
   Future<void> set<T>(Preference<T> pref, T value) async {
+    // Restoring a theme's layout writes homeRows back whole.
+    if (pref.key == homeRows.key) {
+      final rows = HomeRowsSettings.decode(value as String);
+      if (rows != null) {
+        await setHomeRows(rows);
+        return;
+      }
+    }
+    // Themes, the setup wizard and older code still write the old single
+    // style and switch. They change All rows.
+    // setHomeRows writes the style back, worked out to the same value.
+    if (pref.key == homeRowsStyle.key) {
+      await setHomeRows(
+        homeRowsSettings.withLegacyStyle(
+          value as HomeRowsStyle,
+          overlay: get(homeRowInfoOverlay),
+        ),
+      );
+      return;
+    } else if (pref.key == homeRowInfoOverlay.key &&
+        homeRowsSettings.allType == HomeRowKind.classic) {
+      await setHomeRows(homeRowsSettings.withAll(details: value as bool));
+    }
+
     if (pref.key == subtitleMode.key) {
       final prevMode = get(subtitleMode);
       final newMode = value as SubtitleMode;
@@ -911,6 +1129,147 @@ class UserPreferences extends ChangeNotifier {
     notifyListeners();
   }
 
+  String? _homeRowsCacheRaw;
+  HomeRowsSettings? _homeRowsCache;
+
+  /// How every Home row looks for the active account. An account that hasn't
+  /// been moved over yet reads its old settings.
+  HomeRowsSettings get homeRowsSettings {
+    final raw = get(homeRows);
+    if (raw.isNotEmpty) {
+      if (raw != _homeRowsCacheRaw) {
+        _homeRowsCacheRaw = raw;
+        _homeRowsCache = HomeRowsSettings.decode(raw);
+      }
+      final cached = _homeRowsCache;
+      if (cached != null) return cached;
+    }
+    return HomeRowsSettings.fromLegacy(legacyHomeRowValues());
+  }
+
+  /// The old Home settings as the active account has them now.
+  LegacyHomeRows legacyHomeRowValues() =>
+      _legacyHomeRowValues(_activeProfileScopeSuffix());
+
+  /// Stores [settings] and the old settings worked out from them, which
+  /// older apps and other clients still read.
+  Future<void> setHomeRows(HomeRowsSettings settings) async {
+    await _store.set(getEffectivePreference(homeRows), settings.encode());
+    await _writeLegacyHomeRows(settings);
+    notifyListeners();
+  }
+
+  /// The old Home settings as [settings] would have set them. Written straight
+  /// to the store, so the hooks in [set] don't turn them back into a change.
+  Future<void> _writeLegacyHomeRows(HomeRowsSettings settings) async {
+    await _store.set(
+      getEffectivePreference(homeRowsStyle),
+      settings.legacyStyle,
+    );
+    // Only Classic showed the overlay, so the switch keeps its value for
+    // when an older app goes back to Classic.
+    if (settings.allType == HomeRowKind.classic) {
+      await _store.set(
+        getEffectivePreference(homeRowInfoOverlay),
+        settings.allDetails,
+      );
+    }
+    await _store.set(
+      getEffectivePreference(modernCardsOnMyMediaRow),
+      settings.legacyModernCardsOnMyMedia,
+    );
+    final allImageType = settings.allImageType;
+    if (allImageType != null && get(homeRowsUniversalOverride)) {
+      // Older apps put the universal type on every row, so a row with a type
+      // of its own turns it off and they read each row's own key instead.
+      final oneType = settings.rows.values.every(
+        (row) => row.imageType == null || row.imageType == allImageType,
+      );
+      await _store.set(
+        oneType
+            ? getEffectivePreference(homeRowsUniversalImageType)
+            : getEffectivePreference(homeRowsUniversalOverride),
+        oneType ? allImageType : false,
+      );
+    }
+    for (final section in HomeSectionType.values) {
+      if (section == HomeSectionType.none) continue;
+      final row = HomeSectionConfig(type: section);
+      if (allImageType == null && settings.entryFor(row).imageType == null) {
+        // No saved type is how older apps knew a row kept its default. A
+        // bare key from before accounts had their own would show through, so
+        // that account saves the default instead.
+        final bare = homeRowImageType(section);
+        final saved = getEffectivePreference(bare);
+        if (saved.key != bare.key && _store.containsKey(bare.key)) {
+          await _store.set(saved, settings.imageTypeFor(row));
+        } else if (_store.containsKey(saved.key)) {
+          await _store.delete(saved);
+        }
+        continue;
+      }
+      await _store.set(
+        getEffectivePreference(homeRowImageType(section)),
+        settings.imageTypeFor(row),
+      );
+    }
+  }
+
+  // Home rows used to share one style, switch and image type per row. Each
+  // stored account gets them turned into homeRows once, from what it saved,
+  // so updating changes nobody's Home.
+  void _migrateHomeRows() {
+    final scope = _activeProfileScopeSuffix();
+    if (scope != null) unawaited(_migrateHomeRowsFor(scope));
+  }
+
+  /// Moves every account in [scopes] (server id and user id, joined by an
+  /// underscore) over to homeRows. Accounts that have it already are left
+  /// alone.
+  Future<void> migrateHomeRows(Iterable<String> scopes) async {
+    for (final scope in scopes) {
+      await _migrateHomeRowsFor(scope);
+    }
+  }
+
+  Future<void> _migrateHomeRowsFor(String scope) async {
+    final scoped = homeRows.withKey('${homeRows.key}_$scope');
+    if (_store.containsKey(scoped.key)) return;
+    await _store.set(
+      scoped,
+      HomeRowsSettings.fromLegacy(_legacyHomeRowValues(scope)).encode(),
+    );
+  }
+
+  LegacyHomeRows _legacyHomeRowValues(String? scope) {
+    T read<T>(Preference<T> pref) {
+      if (scope != null) {
+        final scoped = pref.withKey('${pref.key}_$scope');
+        if (_store.containsKey(scoped.key)) return _store.get(scoped);
+      }
+      return _store.get(pref);
+    }
+
+    bool saved<T>(Preference<T> pref) =>
+        (scope != null && _store.containsKey('${pref.key}_$scope')) ||
+        _store.containsKey(pref.key);
+
+    return (
+      style: read(homeRowsStyle),
+      overlay: read(homeRowInfoOverlay),
+      modernCardsOnMyMedia: read(modernCardsOnMyMediaRow),
+      universalImageType: read(homeRowsUniversalOverride)
+          ? read(homeRowsUniversalImageType)
+          : null,
+      rowImageTypes: {
+        for (final section in HomeSectionType.values)
+          if (section != HomeSectionType.none &&
+              saved(homeRowImageType(section)))
+            section: read(homeRowImageType(section)),
+      },
+    );
+  }
+
   Future<void> flushPendingWrites() => _store.flushPendingWrites();
 
   static const String _gameGridCellAspectPrefix = 'game_grid_cell_aspect:';
@@ -937,7 +1296,9 @@ class UserPreferences extends ChangeNotifier {
   bool containsPreference<T>(Preference<T> pref, {bool scopedOnly = false}) {
     if (_isScopedPreference(pref)) {
       final scoped = _scopedPreference(pref);
-      if (scoped == null) return false;
+      if (scoped == null) {
+        return !scopedOnly && _store.containsKey(pref.key);
+      }
       final hasScoped = _store.containsKey(scoped.key);
       if (scopedOnly) {
         return hasScoped;
@@ -984,6 +1345,9 @@ class UserPreferences extends ChangeNotifier {
 
   int resolveMaxAudioChannels() => get(maxAudioChannels);
 
+  Duration resolveControlsHideDelay() =>
+      Duration(milliseconds: get(controlsHideDelay));
+
   PosterSize resolveLibraryPosterSize() {
     if (containsPreference(libraryPosterSize, scopedOnly: true)) {
       return get(libraryPosterSize);
@@ -1017,14 +1381,19 @@ class UserPreferences extends ChangeNotifier {
         )
       : const AudioCapabilityProfile.optimistic();
 
-  /// Whether the IEC app packer is the active output path: the preference is
-  /// set, the engine is Media3, and this is Android TV. The single choke
-  /// point that keeps every other engine and platform untouched.
-  bool get media3IecPackerSelected =>
-      get(audioPassthroughOutput) == AudioPassthroughOutput.iecPacker &&
+  /// The live passthrough output: the preference when the engine is Media3
+  /// on Android TV, otherwise [AudioPassthroughOutput.platform]. The single
+  /// choke point that keeps every other engine and platform untouched.
+  AudioPassthroughOutput get media3PassthroughOutput =>
       get(playbackEnginePreference) == PlaybackEnginePreference.media3 &&
-      PlatformDetection.isAndroid &&
-      PlatformDetection.isTV;
+          PlatformDetection.isAndroid &&
+          PlatformDetection.isTV
+      ? get(audioPassthroughOutput)
+      : AudioPassthroughOutput.platform;
+
+  /// Whether the IEC app packer carries every eligible codec.
+  bool get media3IecPackerSelected =>
+      media3PassthroughOutput == AudioPassthroughOutput.iecPacker;
 
   // Mode-aware passthrough resolution. Disabled bitstreams nothing, auto
   // follows the detected hardware capability, and manual follows the stored
@@ -1032,19 +1401,24 @@ class UserPreferences extends ChangeNotifier {
   // the live detected profile is used. Under the IEC packer the capability
   // predicate is the codec's IEC carrier eligibility instead of the raw
   // passthrough encoding, so auto mode and the advertised server profile
-  // follow what the IEC path can actually carry.
+  // follow what the IEC path can actually carry. [appPacked] overrides that
+  // per codec, for the TrueHD-only packer.
   bool _resolvePassthrough(
     Preference<bool> pref,
     bool Function(AudioCapabilityProfile) capabilityOf,
     bool Function(AudioCapabilityProfile) iecCapabilityOf,
-    AudioCapabilityProfile? profile,
-  ) {
-    switch (get(audioPassthroughMode)) {
+    AudioCapabilityProfile? profile, {
+    bool? appPacked,
+  }) {
+    final mode = PlatformDetection.systemDecidesPassthrough
+        ? AudioPassthroughMode.auto
+        : get(audioPassthroughMode);
+    switch (mode) {
       case AudioPassthroughMode.disabled:
         return false;
       case AudioPassthroughMode.auto:
         final capabilities = profile ?? detectedAudioCapabilities;
-        return media3IecPackerSelected
+        return (appPacked ?? media3IecPackerSelected)
             ? iecCapabilityOf(capabilities)
             : capabilityOf(capabilities);
       case AudioPassthroughMode.manual:
@@ -1093,6 +1467,7 @@ class UserPreferences extends ChangeNotifier {
         (p) => p.canPassthroughTrueHd,
         (p) => p.canIecTrueHd,
         profile,
+        appPacked: media3PassthroughOutput != AudioPassthroughOutput.platform,
       );
 
   /// The effective passthrough codec set for the current mode, in wire form
@@ -1241,12 +1616,8 @@ class UserPreferences extends ChangeNotifier {
     return normalizeMediaBarMode(mode) != mediaBarModeOff;
   }
 
-  /// Banner already leaves the first row on screen, so only the other styles
-  /// let it peek over the bar.
-  static bool mediaBarModeAllowsRowPeek(String? mode) {
-    final normalized = normalizeMediaBarMode(mode);
-    return normalized != mediaBarModeOff && normalized != mediaBarModeBanner;
-  }
+  static bool mediaBarModeAllowsRowPeek(String? mode) =>
+      MediaBarStyle.of(mode).allowsRowPeek;
 
   /// Item types the media bar can show.
   ///
@@ -1275,6 +1646,14 @@ class UserPreferences extends ChangeNotifier {
     return mediaBarSourceTypeValues.firstWhere(
       (value) => value.toLowerCase() == normalized,
       orElse: () => mediaBarSourceRandom,
+    );
+  }
+
+  static String normalizeMediaBarSortOrder(String? sortOrder) {
+    final normalized = (sortOrder ?? '').trim().toLowerCase();
+    return mediaBarSortOrderValues.firstWhere(
+      (value) => value.toLowerCase() == normalized,
+      orElse: () => mediaBarSortDefault,
     );
   }
 
@@ -1318,8 +1697,17 @@ class UserPreferences extends ChangeNotifier {
     key: 'pref_home_rows_style',
     defaultValue: PlatformDetection.useMobileUi
         ? HomeRowsStyle.v1
-        : HomeRowsStyle.v2,
+        : (PlatformDetection.isTV ? HomeRowsStyle.carousel : HomeRowsStyle.v2),
     values: HomeRowsStyle.values,
+  );
+
+  /// Each Home row's type, details and image type, as [HomeRowsSettings]
+  /// JSON. Read it through [homeRowsSettings]. [homeRowsStyle],
+  /// [homeRowInfoOverlay], [modernCardsOnMyMediaRow] and the per-row image
+  /// types are worked out from it for older apps, see [setHomeRows].
+  static final homeRows = Preference<String>(
+    key: 'pref_home_rows',
+    defaultValue: '',
   );
 
   static final fullScreenRows = Preference(
@@ -1397,6 +1785,16 @@ class UserPreferences extends ChangeNotifier {
   static final detailsBackdropSize = Preference(
     key: 'pref_details_backdrop_size',
     defaultValue: detailsBackdropFullScreen,
+  );
+
+  static final detailsBackdropShuffle = Preference(
+    key: 'pref_details_backdrop_shuffle',
+    defaultValue: true,
+  );
+
+  static final detailsBackdropIntervalMs = Preference(
+    key: 'pref_details_backdrop_interval_ms',
+    defaultValue: 15000,
   );
 
   /// Plays retro games through the native libretro backend instead of the
@@ -1834,6 +2232,34 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: false,
   );
 
+  /// The shows a server admin picked for My Shows in Kids Mode, as comma
+  /// separated item ids. Empty shows every series the account can see.
+  static final kidsModeShowIds = Preference(
+    key: 'pref_kids_mode_show_ids',
+    defaultValue: '',
+  );
+
+  /// The movies a server admin picked for My Movies in Kids Mode, as comma
+  /// separated item ids. Empty shows every movie the account can see.
+  static final kidsModeMovieIds = Preference(
+    key: 'pref_kids_mode_movie_ids',
+    defaultValue: '',
+  );
+
+  /// The games a server admin picked for My Games in Kids Mode, as comma
+  /// separated game ids. Empty shows every game the account can open.
+  static final kidsModeGameIds = Preference(
+    key: 'pref_kids_mode_game_ids',
+    defaultValue: '',
+  );
+
+  /// Who a child in Kids Mode can ask to leave it, as the JSON list of
+  /// `{userId, title}` a server admin set. Empty hides the Ask button.
+  static final kidsModeGrownUps = Preference(
+    key: 'pref_kids_mode_grown_ups',
+    defaultValue: '',
+  );
+
   /// Settled quality of the adaptive glass renderer from the last session.
   /// Seeds GlassAdaptiveScope's initialQuality so repeat launches skip the
   /// warm-up benchmark. [GlassSettledQuality.unset] means benchmark again.
@@ -1864,12 +2290,6 @@ class UserPreferences extends ChangeNotifier {
     values: ModernCardTransitionSpeed.values,
   );
 
-  /// When on, delays Modern card expansion during rapid navigation until focus settles.
-  static final delayCardExpansionOnRapidScroll = Preference(
-    key: 'pref_delay_card_expansion_on_rapid_scroll',
-    defaultValue: false,
-  );
-
   /// Structural style for the media detail screen. Stored per server and user,
   /// because it syncs to that server's profile.
   static final detailScreenStyle = EnumPreference(
@@ -1878,6 +2298,26 @@ class UserPreferences extends ChangeNotifier {
         ? DetailScreenStyle.modern
         : DetailScreenStyle.frost,
     values: DetailScreenStyle.values,
+  );
+
+  /// How original titles are shown on item detail pages when they differ from
+  /// the localized title. Stored per server like [detailScreenStyle].
+  static final detailOriginalTitleMode = EnumPreference(
+    key: 'pref_detail_original_title_mode',
+    defaultValue: OriginalTitleDisplay.off,
+    values: OriginalTitleDisplay.values,
+  );
+
+  /// How original titles are shown on library cards and HUD when they differ
+  /// from the localized title. Stored per server like [detailScreenStyle].
+  static final libraryOriginalTitleMode = EnumPreference(
+    key: 'pref_library_original_title_mode',
+    defaultValue: OriginalTitleDisplay.off,
+    values: const [
+      OriginalTitleDisplay.off,
+      OriginalTitleDisplay.replace,
+      OriginalTitleDisplay.parentheses,
+    ],
   );
 
   /// When on, the modern detail tabs behave like the search tabs: the first
@@ -1896,6 +2336,13 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: false,
   );
 
+  /// When on, details pages display the full release or air date instead of
+  /// only the production year. Stored per server like [detailScreenStyle].
+  static final detailShowFullDate = Preference(
+    key: 'pref_detail_show_full_date',
+    defaultValue: false,
+  );
+
   /// When on, the details screen hands remote trailers to the system, the
   /// YouTube app on TV or the browser elsewhere, instead of the in-app
   /// player. Local trailers are server files only this app can stream, so
@@ -1911,9 +2358,46 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: false,
   );
 
+  /// Hides the description on movie detail pages.
+  static final hideDetailsMediaDescriptionMovie = Preference(
+    key: 'pref_hide_details_media_description_movie',
+    defaultValue: false,
+  );
+
+  /// Hides the description on show detail pages.
+  static final hideDetailsMediaDescriptionShow = Preference(
+    key: 'pref_hide_details_media_description_show',
+    defaultValue: false,
+  );
+
+  /// Hides the description on season detail pages.
+  static final hideDetailsMediaDescriptionSeason = Preference(
+    key: 'pref_hide_details_media_description_season',
+    defaultValue: false,
+  );
+
+  /// Hides the description on episode detail pages and in episode lists.
+  static final hideDetailsMediaDescriptionEpisode = Preference(
+    key: 'pref_hide_details_media_description_episode',
+    defaultValue: false,
+  );
+
+  /// Hides the description on collection detail pages.
+  static final hideDetailsMediaDescriptionBoxSet = Preference(
+    key: 'pref_hide_details_media_description_box_set',
+    defaultValue: false,
+  );
+
   /// When on, thumbnails on Classic details page are replaced with series thumbnail.
   static final detailUseSeriesThumbnails = Preference(
     key: 'pref_detail_use_series_thumbnails',
+    defaultValue: false,
+  );
+
+  /// When on, Minimalist's episode cards show each episode's description,
+  /// runtime and progress. Off keeps them to the number and the title.
+  static final minimalistEpisodeDetails = Preference(
+    key: 'pref_minimalist_episode_details',
     defaultValue: false,
   );
 
@@ -1972,9 +2456,14 @@ class UserPreferences extends ChangeNotifier {
       get(kidsModeEnabled) ? false : get(detailTrailersExternal);
 
   /// True means hidden. The preference is named for hiding, so Kids Mode
-  /// forces it on rather than off to leave the description out.
-  bool get effectiveHideDetailsMediaDescription =>
-      get(kidsModeEnabled) ? true : get(hideDetailsMediaDescription);
+  /// forces it on rather than off to leave the description out. Otherwise it
+  /// follows the Episode toggle, or the old single switch while that toggle
+  /// was never set.
+  bool get effectiveHideDetailsMediaDescription => get(kidsModeEnabled)
+      ? true
+      : (containsPreference(hideDetailsMediaDescriptionEpisode)
+            ? get(hideDetailsMediaDescriptionEpisode)
+            : get(hideDetailsMediaDescription));
 
   bool get effectiveDetailUseSeriesThumbnails =>
       get(kidsModeEnabled) ? false : get(detailUseSeriesThumbnails);
@@ -1983,11 +2472,20 @@ class UserPreferences extends ChangeNotifier {
   /// to a child and the row carries outside branding.
   bool get effectiveShowDetailRatings => !get(kidsModeEnabled);
 
+  /// Kids Mode has no media bar, so Home leads with the tiles. Settings and
+  /// the profile push keep reading the stored mode.
+  String get effectiveMediaBarMode =>
+      get(kidsModeEnabled) ? mediaBarModeOff : get(mediaBarMode);
+
   /// Kids Mode shows the two as one row whatever the account chose for itself.
   /// Apart they read as two separate places to carry on from, which is a
   /// distinction that means nothing to a child.
   bool get effectiveMergeContinueWatchingNextUp =>
       get(kidsModeEnabled) || get(mergeContinueWatchingNextUp);
+
+  /// Merging needs every server's libraries listed in the first place.
+  bool get effectiveMergeLibrariesByType =>
+      get(enableMultiServerLibraries) && get(mergeLibrariesByType);
 
   /// The online source is an outside catalog no parental rating reaches, so
   /// Kids Mode keeps recommendations inside the server's own library.
@@ -2008,11 +2506,35 @@ class UserPreferences extends ChangeNotifier {
   );
 
   /// Optional id of a plugin-supplied custom theme. When non-empty and the id
-  /// resolves to a registered custom theme, it overrides [visualTheme].
-  /// Empty string means "use the built-in [visualTheme] selection".
+  /// resolves to a registered custom theme, it overrides [visualTheme]. A
+  /// reserved built-in id picks that built-in. Empty string means "use the
+  /// built-in [visualTheme] selection".
   static final customThemeId = Preference(
     key: 'pref_custom_theme_id',
     defaultValue: '',
+  );
+
+  /// The settings a theme's layout replaced on this device, as a JSON map of
+  /// synced keys to their wire values, for Restore my previous layout. Empty
+  /// when there is nothing to restore.
+  static final themeLayoutSnapshot = Preference(
+    key: 'pref_theme_layout_snapshot',
+    defaultValue: '',
+  );
+
+  /// Whether screens a theme lays out with its own layout tree draw that
+  /// tree on this device. Taking a theme's layout turns it on, and it's never
+  /// synced.
+  static final themeScreenLayouts = Preference(
+    key: 'pref_theme_screen_layouts',
+    defaultValue: false,
+  );
+
+  /// Whether a theme's media bar tree draws on this device. Taking a theme's
+  /// layout turns it on, and it's never synced.
+  static final themeMediaBarLayout = Preference(
+    key: 'pref_theme_media_bar_layout',
+    defaultValue: false,
   );
 
   static final showClock = Preference(
@@ -2147,7 +2669,11 @@ class UserPreferences extends ChangeNotifier {
 
   static final navbarPosition = EnumPreference(
     key: 'pref_navbar_position',
-    defaultValue: NavbarPosition.top,
+    defaultValue:
+        PlatformDetection.useMobileUi &&
+            (!PlatformDetection.isWeb || PreviewMode.active)
+        ? NavbarPosition.bottom
+        : NavbarPosition.top,
     values: NavbarPosition.values,
   );
 
@@ -2157,6 +2683,18 @@ class UserPreferences extends ChangeNotifier {
     key: 'pref_bottom_navbar_style',
     defaultValue: BottomNavbarStyle.dock,
     values: BottomNavbarStyle.values,
+  );
+
+  static final topNavbarStyle = EnumPreference(
+    key: 'pref_top_navbar_style',
+    defaultValue: TopNavbarStyle.classic,
+    values: TopNavbarStyle.values,
+  );
+
+  static final sidebarStyle = EnumPreference(
+    key: 'pref_sidebar_style',
+    defaultValue: SidebarStyle.classic,
+    values: SidebarStyle.values,
   );
 
   /// Comma separated [BottomNavTab] names pinned between Home and You. Empty
@@ -2179,8 +2717,19 @@ class UserPreferences extends ChangeNotifier {
     key: 'enable_multi_server_libraries',
     defaultValue: false,
   );
+  /// Shows every server's movie libraries as one Movies library and their
+  /// show libraries as one TV Shows library, with a title several servers
+  /// hold listed once.
+  static final mergeLibrariesByType = Preference(
+    key: 'merge_libraries_by_type',
+    defaultValue: false,
+  );
   static final mergeRecentRowsByType = Preference(
     key: 'pref_merge_recent_rows_by_type',
+    defaultValue: false,
+  );
+  static final hideWatchedInRecentRows = Preference(
+    key: 'pref_hide_watched_in_recent_rows',
     defaultValue: false,
   );
 
@@ -2247,6 +2796,17 @@ class UserPreferences extends ChangeNotifier {
     key: 'pref_hide_backdrops_in_libraries',
     defaultValue: false,
   );
+
+  static final hideLibraryWatchProgress = Preference(
+    key: 'pref_hide_library_watch_progress',
+    defaultValue: false,
+  );
+
+  static final hideLibraryUnwatchedCount = Preference(
+    key: 'pref_hide_library_unwatched_count',
+    defaultValue: false,
+  );
+
   static final maxBitrate = Preference(
     key: 'pref_max_bitrate',
     defaultValue: '120',
@@ -2256,6 +2816,11 @@ class UserPreferences extends ChangeNotifier {
     key: 'pref_max_video_resolution',
     defaultValue: MaxVideoResolution.auto,
     values: MaxVideoResolution.values,
+  );
+
+  static final bufferAhead = Preference(
+    key: 'buffer_ahead',
+    defaultValue: 'default',
   );
 
   static final mediaQueuingEnabled = Preference(
@@ -2374,6 +2939,18 @@ class UserPreferences extends ChangeNotifier {
     values: ScreensaverTimeout.values,
   );
 
+  static final screensaverDuringAudio = Preference(
+    key: 'pref_screensaver_during_audio',
+    defaultValue: false,
+  );
+
+  /// Minutes without a button press before the TV is left to sleep, or 0 for
+  /// never.
+  static final sleepAfterIdle = Preference(
+    key: 'pref_sleep_after_idle',
+    defaultValue: 0,
+  );
+
   static final screensaverDimming = Preference(
     key: 'pref_screensaver_dimming',
     defaultValue: 30,
@@ -2424,11 +3001,14 @@ class UserPreferences extends ChangeNotifier {
     values: AutoHdrSwitchingBehavior.values,
   );
 
-  /// Windows only. A native window that fails to start falls back to the
-  /// texture by itself.
+  /// Windows and Linux on Wayland. A native window that fails to start falls
+  /// back to the texture by itself. Linux keeps SDR on the texture by default:
+  /// the surface output is newer there, and SDR gains nothing from it.
   static final videoRenderer = EnumPreference(
     key: 'video_renderer',
-    defaultValue: VideoRenderer.nativeWindow,
+    defaultValue: PlatformDetection.isLinux
+        ? VideoRenderer.nativeHdrOnly
+        : VideoRenderer.nativeWindow,
     values: VideoRenderer.values,
   );
 
@@ -2450,6 +3030,26 @@ class UserPreferences extends ChangeNotifier {
   static final cadenceSlowdown = Preference(
     key: 'cadence_slowdown',
     defaultValue: false,
+  );
+
+  static final upscaleLowResolutionVideo = Preference(
+    key: 'upscale_low_resolution_video',
+    defaultValue: false,
+  );
+
+  static final upscaleFullHdVideo = Preference(
+    key: 'upscale_full_hd_video',
+    defaultValue: false,
+  );
+
+  static final upscaleAnimationLineArt = Preference(
+    key: 'upscale_animation_line_art',
+    defaultValue: false,
+  );
+
+  static final hdrToneMapPeakNits = Preference(
+    key: 'hdr_tone_map_peak_nits',
+    defaultValue: 'off',
   );
 
   static final media3SkipSilence = Preference(
@@ -2603,6 +3203,21 @@ class UserPreferences extends ChangeNotifier {
     key: 'video_start_delay',
     defaultValue: 0,
   );
+
+  /// The saved audio delay, in milliseconds, for audio the device decodes.
+  /// Negative plays the audio earlier. Added to the delay set in the player.
+  static final audioDelayDecoded = Preference(
+    key: 'audio_delay_decoded_ms',
+    defaultValue: 0,
+  );
+
+  /// The saved audio delay, in milliseconds, for passthrough audio. Kept
+  /// apart from [audioDelayDecoded] because a receiver decoding a bitstream
+  /// usually lags by a different amount than one playing PCM.
+  static final audioDelayPassthrough = Preference(
+    key: 'audio_delay_passthrough_ms',
+    defaultValue: 0,
+  );
   static final audioFallbackCodec = EnumPreference(
     key: 'audio_fallback_codec',
     defaultValue: AudioFallbackCodec.auto,
@@ -2629,6 +3244,12 @@ class UserPreferences extends ChangeNotifier {
     key: 'pref_audio_passthrough_output',
     defaultValue: AudioPassthroughOutput.platform,
     values: AudioPassthroughOutput.values,
+  );
+
+  /// Linux only: decode a passthrough track when the output plays it silently.
+  static final passthroughSilentFallback = Preference(
+    key: 'pref_passthrough_silent_fallback',
+    defaultValue: true,
   );
 
   static final downmixToStereo = Preference(
@@ -2679,6 +3300,21 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: false,
   );
 
+  static final binauralHeadphones = Preference(
+    key: 'binaural_headphones',
+    defaultValue: false,
+  );
+
+  static final loudnessTargetLufs = Preference(
+    key: 'loudness_target_lufs',
+    defaultValue: 'off',
+  );
+
+  static final atmosSpeakerLayout = Preference(
+    key: 'atmos_speaker_layout',
+    defaultValue: 'off',
+  );
+
   static final customMpvConfEnabled = Preference(
     key: 'custom_mpv_conf_enabled',
     defaultValue: false,
@@ -2696,7 +3332,10 @@ class UserPreferences extends ChangeNotifier {
 
   static final hardwareDecoding = Preference(
     key: 'hardware_decoding',
-    defaultValue: PlatformDetection.isAndroid || PlatformDetection.isIOS,
+    defaultValue:
+        PlatformDetection.isAndroid ||
+        PlatformDetection.isIOS ||
+        PlatformDetection.isWindows,
   );
 
   static final playbackEnginePreference = EnumPreference(
@@ -2803,6 +3442,42 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: 0.04,
   );
 
+  /// The outline as a percent of the width each player draws by default.
+  static final subtitlesStrokeWidth = Preference(
+    key: 'subtitles_stroke_width',
+    defaultValue: 100,
+  );
+
+  static final subtitlesShadow = Preference(
+    key: 'subtitles_shadow',
+    defaultValue: false,
+  );
+
+  /// Percent opacity of the black drop shadow.
+  static final subtitlesShadowIntensity = Preference(
+    key: 'subtitles_shadow_intensity',
+    defaultValue: 80,
+  );
+
+  /// Steps of 2% of the text size.
+  static final subtitlesShadowOffset = Preference(
+    key: 'subtitles_shadow_offset',
+    defaultValue: 2,
+  );
+
+  /// Steps of 2% of the text size.
+  static final subtitlesShadowBlur = Preference(
+    key: 'subtitles_shadow_blur',
+    defaultValue: 2,
+  );
+
+  /// A family from the downloadable subtitle fonts, or empty for each
+  /// player's own font.
+  static final subtitlesFont = Preference(
+    key: 'subtitles_font',
+    defaultValue: '',
+  );
+
   static final secondarySubtitleSizeAdjustment = Preference<double>(
     key: 'secondary_subtitle_size_adjustment',
     defaultValue: 0.0,
@@ -2905,6 +3580,21 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: false,
   );
 
+  static final rewindSubtitles = Preference(
+    key: 'pref_rewind_subtitles',
+    defaultValue: false,
+  );
+
+  static final quickSubtitleToggle = Preference(
+    key: 'pref_quick_subtitle_toggle',
+    defaultValue: false,
+  );
+
+  static final quickSubtitleToggleToast = Preference(
+    key: 'pref_quick_subtitle_toggle_toast',
+    defaultValue: true,
+  );
+
   static final mediaSegmentActions = Preference(
     key: 'media_segment_actions',
     defaultValue: 'intro:askToSkip,outro:askToSkip',
@@ -2942,6 +3632,23 @@ class UserPreferences extends ChangeNotifier {
   static final skipForwardLength = Preference(
     key: 'skipForwardLength',
     defaultValue: 30000,
+  );
+
+  static final appleTvClickpadSeekMode = EnumPreference(
+    key: 'appleTvClickpadSeekMode',
+    defaultValue: AppleTvClickpadSeekMode.always,
+    values: AppleTvClickpadSeekMode.values,
+  );
+
+  static final controlsHideDelay = Preference(
+    key: 'controlsHideDelay',
+    defaultValue: 5000,
+  );
+
+  /// How much the player controls dim while HDR plays, in percent.
+  static final hdrControlsDimming = Preference(
+    key: 'hdrControlsDimming',
+    defaultValue: 0,
   );
 
   static final unpauseRewindDuration = Preference(
@@ -2986,6 +3693,13 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: true,
   );
 
+  /// Kept on the device rather than synced, since it tunes the local touch
+  /// screen.
+  static final playerSwipeSeek = Preference(
+    key: 'pref_player_swipe_seek',
+    defaultValue: true,
+  );
+
   /// Where brightness and volume swipe gesture indicators appear relative to the swipe side.
   /// Belongs to the device, since it tunes the local touch screen, so it isn't synced.
   static final gestureIndicatorPlacement = EnumPreference(
@@ -3017,9 +3731,11 @@ class UserPreferences extends ChangeNotifier {
     key: 'osdButtonOrderDesktop',
     defaultValue: '',
   );
+  /// Android TV keeps its download actions hidden until the Download button is
+  /// switched on, so this list starts with it.
   static final hiddenDetailButtonsTv = Preference(
     key: 'hiddenDetailButtonsTv',
-    defaultValue: '',
+    defaultValue: 'download',
   );
   static final hiddenDetailButtonsMobile = Preference(
     key: 'hiddenDetailButtonsMobile',
@@ -3108,6 +3824,11 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: '10',
   );
 
+  static final mediaBarSortOrder = Preference(
+    key: 'mediaBarSortOrder',
+    defaultValue: mediaBarSortDefault,
+  );
+
   /// Flags a series slide whose episodes aired lately as a new season or new
   /// episodes, whatever source put it on the bar.
   static final mediaBarNewReleaseBanner = Preference(
@@ -3120,6 +3841,39 @@ class UserPreferences extends ChangeNotifier {
   static final mediaBarNewReleaseDays = Preference(
     key: 'mediaBarNewReleaseDays',
     defaultValue: 30,
+  );
+
+  static const mediaBarNewSeries = 'newSeries';
+  static const mediaBarNewSeason = 'newSeason';
+  static const mediaBarNewEpisodes = 'newEpisodes';
+  static const mediaBarNewMovie = 'newMovie';
+
+  /// Which labels the banner puts on, comma separated. The banner switch above
+  /// still turns them all off, since older apps only read that.
+  static final mediaBarNewReleaseKinds = Preference(
+    key: 'mediaBarNewReleaseKinds',
+    defaultValue:
+        '$mediaBarNewSeries,$mediaBarNewSeason,$mediaBarNewEpisodes,$mediaBarNewMovie',
+  );
+
+  /// How many days after its release a movie stays new. Longer than for
+  /// series, since a cinema release reaches servers months after it opens.
+  static final mediaBarNewMovieDays = Preference(
+    key: 'mediaBarNewMovieDays',
+    defaultValue: 120,
+  );
+
+  /// Whether the new movie label shows the movie's tagline under it.
+  static final mediaBarNewMovieDetail = Preference(
+    key: 'mediaBarNewMovieDetail',
+    defaultValue: true,
+  );
+
+  /// Series the user has started or marked as favorite go to the front of
+  /// the bar.
+  static final mediaBarFollowedFirst = Preference(
+    key: 'mediaBarFollowedFirst',
+    defaultValue: false,
   );
 
   static final navbarOpacity = Preference(
@@ -3161,7 +3915,7 @@ class UserPreferences extends ChangeNotifier {
 
   static final mediaBarTrailerPreview = Preference(
     key: 'mediaBarTrailerPreview',
-    defaultValue: true,
+    defaultValue: false,
   );
 
   static final mediaBarTrailerAudio = Preference(
@@ -3255,16 +4009,9 @@ class UserPreferences extends ChangeNotifier {
     HomeSectionType sectionType,
   ) => EnumPreference(
     key: 'homeRowImageType_${sectionType.serializedName}',
-    defaultValue: _defaultHomeRowImageType(sectionType),
+    defaultValue: homeRowsDefaultImageType(sectionType),
     values: ImageType.values,
   );
-
-  static ImageType _defaultHomeRowImageType(HomeSectionType sectionType) {
-    return switch (sectionType) {
-      HomeSectionType.libraryTilesSmall => ImageType.thumb,
-      _ => ImageType.poster,
-    };
-  }
 
   static final detailsBackgroundBlurAmount = Preference(
     key: 'detailsBackgroundBlurAmount',
@@ -3296,6 +4043,11 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: PersonalRatingStyle.thumbs,
   );
 
+  static final personalRatingIntervals = Preference<int>(
+    key: 'pref_personal_rating_intervals',
+    defaultValue: 11,
+  );
+
   static final tmdbApiKey = Preference(key: 'tmdbApiKey', defaultValue: '');
 
   static final showRatingLabels = Preference(
@@ -3305,7 +4057,7 @@ class UserPreferences extends ChangeNotifier {
 
   static final showRatingBadges = Preference(
     key: 'showRatingBadges',
-    defaultValue: true,
+    defaultValue: false,
   );
 
   static final enabledRatings = Preference(
@@ -3384,14 +4136,6 @@ class UserPreferences extends ChangeNotifier {
     badges: mediaBarShowRatingBadges,
   );
 
-  static bool mediaBarModeDrawsRatings(String? mode) =>
-      const {
-        mediaBarModeMoonfin,
-        mediaBarModeMakd,
-        mediaBarModeGallery,
-        mediaBarModeBanner,
-      }.contains(normalizeMediaBarMode(mode));
-
   /// Content ratings the viewer has blocked, as an upper cased CSV. Blocked
   /// means hidden from every list and refused on open and on play, not just
   /// filtered out of the home rows. Scoped but deliberately not synced: a
@@ -3445,11 +4189,6 @@ class UserPreferences extends ChangeNotifier {
 
   static final imdbLowestRatedMoviesEnabled = Preference(
     key: 'imdb_lowest_rated_movies_enabled',
-    defaultValue: false,
-  );
-
-  static final imdbTopEnglishMoviesEnabled = Preference(
-    key: 'imdb_top_english_movies_enabled',
     defaultValue: false,
   );
 
@@ -3523,7 +4262,8 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: false,
   );
 
-  /// Every TMDB home section, against the preference that turns it on.
+  /// Every TMDB home section, against its old switch, which older app versions
+  /// still read.
   static final Map<HomeSectionType, Preference<bool>> tmdbSectionEnabled = {
     HomeSectionType.tmdbPopularMovies: tmdbPopularMoviesEnabled,
     HomeSectionType.tmdbTopRatedMovies: tmdbTopRatedMoviesEnabled,
@@ -3750,11 +4490,8 @@ class UserPreferences extends ChangeNotifier {
     );
   }
 
-  /// The only rows Kids Mode leaves standing: the way into the libraries, what
-  /// arrived in them lately, and what is part way through being watched.
-  ///
-  /// My Media rather than its small variant, since artwork is what a child
-  /// picks a library by.
+  /// The only rows Kids Mode leaves standing: what arrived lately and what is
+  /// part way through being watched.
   ///
   /// An allow list rather than a block list, so a row added later stays hidden
   /// until someone decides a child should see it. Everything else pulls from
@@ -3766,7 +4503,6 @@ class UserPreferences extends ChangeNotifier {
   /// account turns up here too. Blocked ratings are what hold that back, and
   /// they're set apart from this mode.
   static const _kidsModeAllowedSections = <HomeSectionType>{
-    HomeSectionType.libraryTilesSmall,
     HomeSectionType.latestMedia,
     HomeSectionType.resume,
     HomeSectionType.nextUp,
@@ -3779,34 +4515,12 @@ class UserPreferences extends ChangeNotifier {
 
     // Plugin rows go too. A plugin renders whatever it was handed, which is
     // not something this mode is in any position to vouch for.
-    final kept = configs
+    return configs
         .where(
           (c) =>
               !c.isPluginDynamic && _kidsModeAllowedSections.contains(c.type),
         )
         .toList();
-
-    // Kids Mode drops the libraries entry from the navbar, so My Media has to
-    // be on the home screen or there's no way into a library at all. It leads
-    // rather than sitting wherever the account had it, since everything else
-    // here is something to carry on with and the way in belongs above those.
-    final libraries = kept
-        .where((c) => c.type == HomeSectionType.libraryTilesSmall)
-        .toList();
-    final rest = kept
-        .where((c) => c.type != HomeSectionType.libraryTilesSmall)
-        .toList();
-    return [
-      if (libraries.isEmpty)
-        const HomeSectionConfig(
-          type: HomeSectionType.libraryTilesSmall,
-          enabled: true,
-          order: -1,
-        )
-      else
-        ...libraries,
-      ...rest,
-    ];
   }
 
   static final themeMusicEnabled = Preference(
@@ -3819,8 +4533,9 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: 30,
   );
 
-  // Desktop player volume (0-100), independent of the OS volume. Persisted so
-  // playback resumes at the last level instead of jumping to max.
+  // Desktop player volume in percent, independent of the OS volume, up to
+  // maxPlayerVolume. Persisted so playback resumes at the last level instead
+  // of jumping to max.
   static final playerVolume = Preference(
     key: 'player_volume',
     defaultValue: 100.0,
@@ -3838,8 +4553,28 @@ class UserPreferences extends ChangeNotifier {
     key: 'pref_live_direct',
     defaultValue: false,
   );
+  /// The Watch Parties master switch. The key keeps its SyncPlay name.
   static final syncPlayEnabled = Preference(
     key: 'pref_syncplay_enabled',
+    defaultValue: true,
+  );
+
+  /// What a Jellyfin user starts: `moonbase` or `syncplay`. Rooms of both
+  /// kinds can be joined either way.
+  static final watchPartyService = EnumPreference(
+    key: 'pref_watch_party_service',
+    defaultValue: WatchPartyServiceChoice.moonbase,
+    values: WatchPartyServiceChoice.values,
+  );
+
+  static final watchPartyChatOverlay = Preference(
+    key: 'pref_watch_party_chat_overlay',
+    defaultValue: true,
+  );
+
+  /// In-app banners when someone on the server starts a party. Opt-in.
+  static final watchPartyAlerts = Preference(
+    key: 'pref_watch_party_alerts',
     defaultValue: false,
   );
 
@@ -3906,9 +4641,25 @@ class UserPreferences extends ChangeNotifier {
   static Preference<String> moonbaseUrlForServer(String serverId) =>
       Preference(key: 'pref_moonbase_url_$serverId', defaultValue: '');
 
+  /// A Plex user's Library Visibility and Library Order, as JSON, since Plex
+  /// has nowhere to keep them. Empty until the user saves one.
+  static Preference<String> plexUserConfiguration(
+    String serverId,
+    String userId,
+  ) => Preference(
+    key: 'pref_plex_user_configuration_${serverId}_$userId',
+    defaultValue: '',
+  );
+
   static Preference<bool> pluginSyncInitializedForServer(String serverKey) =>
       Preference(
         key: 'pref_plugin_sync_initialized_$serverKey',
+        defaultValue: false,
+      );
+
+  static Preference<bool> pluginMissingOnServer(String serverKey) =>
+      Preference(
+        key: 'pref_plugin_missing_$serverKey',
         defaultValue: false,
       );
 
@@ -3932,6 +4683,11 @@ class UserPreferences extends ChangeNotifier {
   static final confirmExit = Preference(
     key: 'confirm_exit',
     defaultValue: true,
+  );
+
+  static final remoteMediaNotification = Preference(
+    key: 'remote_media_notification',
+    defaultValue: false,
   );
 
   static final updateNotificationsEnabled = Preference(
@@ -4044,6 +4800,13 @@ class UserPreferences extends ChangeNotifier {
   /// scoped to the active server and user, so this preference is scoped too.
   static final liveTvLastChannelId = Preference(
     key: 'live_tv_last_channel_id',
+    defaultValue: '',
+  );
+
+  /// Mine or Everyone on the Live TV Recordings screen: '' until the user has
+  /// chosen, then 'mine' or 'everyone'. Scoped per server and user.
+  static const recordingsScope = Preference<String>(
+    key: 'pref_livetv_recordings_scope',
     defaultValue: '',
   );
 
@@ -4297,16 +5060,6 @@ class UserPreferences extends ChangeNotifier {
     defaultValue: false,
   );
 
-  // Android TV only: the detail page keeps its download, delete, and
-  // download-all actions hidden until the user opts in from
-  // Settings -> Playback -> Offline Downloads. Other platforms offer
-  // downloads unconditionally, and nothing about existing downloads or the
-  // management screens is gated by this.
-  static final tvOfflineDownloads = Preference(
-    key: 'tv_offline_downloads',
-    defaultValue: false,
-  );
-
   // JSON-encoded list of server base URLs whose TLS certificate the native
   // download engine rejected (typically self-signed). Downloads for these
   // servers run on the legacy in-process engine, which accepts any cert.
@@ -4321,13 +5074,18 @@ class UserPreferences extends ChangeNotifier {
   );
 
   /// Hours after an episode or movie the user downloaded by hand was watched
-  /// before it is removed: 0 right away, -1 never. Smart downloads and
+  /// before it is removed: 0 right away, -1 never, [removeWatchedAsk] asks
+  /// once one is played to the end from its file. Smart downloads and
   /// followed series remove what they queued by their own settings. One
   /// setting for the device, like the downloads themselves.
   static final downloadRemoveWatchedAfterHours = Preference(
     key: 'download_remove_watched_after_hours',
     defaultValue: -1,
   );
+
+  /// [downloadRemoveWatchedAfterHours] value that deletes nothing on its own
+  /// but asks, once a download is played to the end, whether to delete it.
+  static const removeWatchedAsk = -2;
 
   /// When the remove-watched setting was last turned on. Only what is watched
   /// after it is removed, so turning it on never empties the downloads the

@@ -200,6 +200,21 @@ void main() {
       expect(siloItemToBaseItemDto({'type': 'movie'}), isNull);
     });
 
+    test("a list entry's provider id comes from its id", () {
+      Map<String, dynamic>? ids(String type, String id) =>
+          siloItemToBaseItemDto({
+                'type': type,
+                'content_id': id,
+                'title': 'Listed',
+              })?['ProviderIds']
+              as Map<String, dynamic>?;
+
+      expect(ids('movie', 'movie-imdb-tt0295701'), {'Imdb': 'tt0295701'});
+      expect(ids('series', 'series-tmdb-1399'), {'Tmdb': '1399'});
+      // A season is keyed on its series, so the id isn't its own.
+      expect(ids('season', 'season-imdb-tt1641384-1'), isEmpty);
+    });
+
     test('a bare list entry maps with what it has', () {
       final dto = siloItemToBaseItemDto({
         'type': 'movie',
@@ -371,6 +386,94 @@ void main() {
     });
   });
 
+  group('multi-episode files', () {
+    Map<String, dynamic> episode(Map<String, dynamic> extra) =>
+        siloItemToBaseItemDto({
+          'type': 'episode',
+          'content_id': 'episode-x-1-3',
+          'series_id': 'series-x',
+          'season_number': 1,
+          'episode_number': 3,
+          ...extra,
+        }, images: images)!;
+
+    test('a folded E03-E04 row carries its last episode', () {
+      final dto = episode({'episode_number_end': 4});
+      expect(dto['IndexNumber'], 3);
+      expect(dto['IndexNumberEnd'], 4);
+    });
+
+    test('a folded row is named after every episode it holds', () {
+      final dto = episode({
+        'title': 'Boxed In',
+        'episode_number_end': 4,
+        'spanned_episodes': [
+          {
+            'content_id': 'episode-x-1-4',
+            'episode_number': 4,
+            'title': 'Beekeepers',
+          },
+        ],
+      });
+      expect(dto['Name'], 'Boxed In / Beekeepers');
+    });
+
+    test('a folded row joins the overviews like Jellyfin', () {
+      final dto = episode({
+        'title': 'Boxed In',
+        'overview': 'Trapped in a box.',
+        'episode_number_end': 4,
+        'spanned_episodes': [
+          {
+            'content_id': 'episode-x-1-4',
+            'episode_number': 4,
+            'title': 'Beekeepers',
+            'overview': 'Honey from a wasps nest.',
+          },
+        ],
+      });
+      expect(dto['Overview'], 'Trapped in a box. / Honey from a wasps nest.');
+    });
+
+    test('a folded part with no title leaves the name alone', () {
+      final dto = episode({
+        'title': 'Boxed In',
+        'episode_number_end': 4,
+        'spanned_episodes': [
+          {'content_id': 'episode-x-1-4', 'episode_number': 4},
+        ],
+      });
+      expect(dto['Name'], 'Boxed In');
+    });
+
+    test("an episode's detail reads the range off its files", () {
+      final dto = episode({
+        'versions': [
+          {'id': 'v1', 'multi_episode_start': 3, 'multi_episode_end': 4},
+        ],
+      });
+      expect(dto['IndexNumberEnd'], 4);
+    });
+
+    test('a single-episode copy beside the double file keeps it single', () {
+      final dto = episode({
+        'versions': [
+          {'id': 'v1', 'multi_episode_start': 3, 'multi_episode_end': 4},
+          {'id': 'v2'},
+        ],
+      });
+      expect(dto.containsKey('IndexNumberEnd'), isFalse);
+    });
+
+    test('a single episode has no end', () {
+      expect(episode({}).containsKey('IndexNumberEnd'), isFalse);
+      expect(
+        episode({'episode_number_end': 3}).containsKey('IndexNumberEnd'),
+        isFalse,
+      );
+    });
+  });
+
   group('artwork rules for episodes', () {
     test('a series poster sent with an episode never becomes its image', () {
       final dto = siloItemToBaseItemDto({
@@ -449,6 +552,7 @@ void main() {
         'type': 'series',
         'content_id': 'series-y',
         'poster_url': '/own.webp',
+        'backdrop_urls': ['/own-bg0.webp'],
       }, images: images);
       siloItemToBaseItemDto({
         'type': 'episode',
@@ -456,10 +560,67 @@ void main() {
         'series_id': 'series-y',
         'poster_url': '/borrowed.webp',
         'poster_is_episode_still': false,
+        'backdrop_urls': ['/borrowed-bg0.webp', '/borrowed-bg1.webp'],
+        'backdrop_is_episode_still': false,
       }, images: images);
       expect(
         images.urlFor('series-y', SiloImageType.primary),
         'https://silo.example/own.webp',
+      );
+      expect(
+        images.urlFor('series-y', SiloImageType.backdrop, index: 0),
+        'https://silo.example/own-bg0.webp',
+      );
+      expect(
+        images.urlFor('series-y', SiloImageType.backdrop, index: 1),
+        isNull,
+      );
+    });
+
+    test('episode detail fills remaining series backdrops after a single-backdrop search seed', () {
+      // Compact search entry seeds index 0 only without marking the series known.
+      siloItemToBaseItemDto({
+        'type': 'episode',
+        'content_id': 'episode-s-1-1',
+        'series_id': 'series-s',
+        'backdrop_url': '/bg0.webp',
+        'backdrop_is_episode_still': false,
+      }, images: images);
+      // Later episode detail carries the full series backdrop_urls set.
+      final detail = siloItemToBaseItemDto({
+        'type': 'episode',
+        'content_id': 'episode-s-1-1',
+        'series_id': 'series-s',
+        'backdrop_urls': ['/bg0.webp', '/bg1.webp', '/bg2.webp'],
+        'backdrop_is_episode_still': false,
+      }, images: images)!;
+      expect(detail['ParentBackdropImageTags'], hasLength(3));
+      expect(
+        images.urlFor('series-s', SiloImageType.backdrop, index: 1),
+        'https://silo.example/bg1.webp',
+      );
+      expect(
+        images.urlFor('series-s', SiloImageType.backdrop, index: 2),
+        'https://silo.example/bg2.webp',
+      );
+    });
+
+    test('a series mapped without a backdrop still takes the episode one', () {
+      siloItemToBaseItemDto({
+        'type': 'series',
+        'content_id': 'series-z',
+        'poster_url': '/own.webp',
+      }, images: images);
+      siloItemToBaseItemDto({
+        'type': 'episode',
+        'content_id': 'episode-z-1-1',
+        'series_id': 'series-z',
+        'backdrop_urls': ['/bg0.webp', '/bg1.webp'],
+        'backdrop_is_episode_still': false,
+      }, images: images);
+      expect(
+        images.urlFor('series-z', SiloImageType.backdrop, index: 1),
+        'https://silo.example/bg1.webp',
       );
     });
 
@@ -606,9 +767,19 @@ void main() {
       expect(ud['LastPlayedDate'], '2026-10-09T01:54:33.0000000Z');
     });
 
-    test('a played item has no resume position', () {
+    test('a played item being rewatched keeps its position', () {
       final ud = userData({
         'user_data': {'position_seconds': 600, 'duration_seconds': 2400},
+        'user_state': {'played': true},
+      });
+      expect(ud['PlaybackPositionTicks'], secondsToTicks(600));
+      expect(ud['PlayedPercentage'], 25);
+      expect(ud['Played'], isTrue);
+    });
+
+    test('a played item with no position has none', () {
+      final ud = userData({
+        'user_data': {'duration_seconds': 2400},
         'user_state': {'played': true},
       });
       expect(ud['PlaybackPositionTicks'], 0);
@@ -644,7 +815,7 @@ void main() {
 
     test('a completed progress entry is played, at 0', () {
       final ud = siloProgressToUserData({
-        'position_seconds': 2800,
+        'position_seconds': 0,
         'duration_seconds': 2832,
         'completed': true,
       });
@@ -652,6 +823,17 @@ void main() {
       expect(ud['PlayCount'], 1);
       expect(ud['PlaybackPositionTicks'], 0);
       expect(ud.containsKey('PlayedPercentage'), isFalse);
+    });
+
+    test('a completed progress entry being rewatched keeps its position', () {
+      final ud = siloProgressToUserData({
+        'position_seconds': 708,
+        'duration_seconds': 2832,
+        'completed': true,
+      });
+      expect(ud['Played'], isTrue);
+      expect(ud['PlaybackPositionTicks'], secondsToTicks(708));
+      expect(ud['PlayedPercentage'], 25);
     });
   });
 

@@ -5,6 +5,7 @@ import 'package:get_it/get_it.dart';
 import 'package:moonfin_design/moonfin_design.dart';
 import 'package:jellyfin_preference/jellyfin_preference.dart';
 
+import '../../../preference/user_preferences.dart';
 import '../../../util/idiom/app_ui_idiom.dart';
 import '../../../util/platform_detection.dart';
 import '../../../util/focus/dpad_keys.dart';
@@ -40,6 +41,13 @@ Widget withBackClose(BuildContext dialogContext, Widget child) {
         skipTraversal: true,
         onKeyEvent: (_, event) {
           if (!event.logicalKey.isBackKey) return KeyEventResult.ignored;
+          // A focused text field owns backspace, so it deletes rather than closes.
+          if (event.logicalKey == LogicalKeyboardKey.backspace &&
+              FocusManager.instance.primaryFocus?.context
+                      ?.findAncestorWidgetOfExactType<EditableText>() !=
+                  null) {
+            return KeyEventResult.ignored;
+          }
           if (event is KeyDownEvent || event is KeyUpEvent) {
             closeDialog();
             return KeyEventResult.handled;
@@ -137,7 +145,7 @@ Widget buildSettingsLeadingIconShell(
 }
 
 Color settingsHeadlineColor() =>
-    AppUiIdiomResolver.appleTvStyle && AppColorScheme.isNeonPulse
+    AppUiIdiomResolver.appleTvStyle && AppColorScheme.accentTitles
     ? AppColorScheme.accent
     : AppColorScheme.onSurface;
 
@@ -179,7 +187,7 @@ BoxDecoration _settingsTileDecoration(
   if (AppUiIdiomResolver.appleTvStyle) {
     if (!focused) return const BoxDecoration();
     return BoxDecoration(
-      color: AppColorScheme.isNeonPulse
+      color: AppColorScheme.accentTitles
           ? AppColorScheme.accent.withValues(alpha: 0.38)
           : AppColorScheme.surfaceVariant,
       borderRadius: AppRadius.circular(12),
@@ -532,7 +540,10 @@ class _EnumPreferenceTileState<T extends Enum>
         title: widget.title,
         description: widget.description,
         options: [for (final v in values) widget.labelOf(v)],
-        currentIndex: () => values.indexOf(_binding.value),
+        // A value the tile no longer offers reads as its first option.
+        currentIndex: () => values.contains(_binding.value)
+            ? values.indexOf(_binding.value)
+            : 0,
       ),
       child: _buildTile(context, values),
     );
@@ -619,7 +630,7 @@ Future<T?> showSettingsPicker<T>(
   required List<T> values,
   required T current,
   required String Function(T value) labelOf,
-  String Function(T value)? subtitleOf,
+  String? Function(T value)? subtitleOf,
   Widget Function(T value)? leadingOf,
   void Function(T value, int index)? onTry,
 }) {
@@ -1083,6 +1094,17 @@ class _StringPickerPreferenceTileState
       widget.preference,
       oldWidget.preference,
     );
+    // Several tiles can write one preference (the media segment actions),
+    // so re-read it when a sibling changed it rather than keep the value
+    // read in initState.
+    if (_binding.value !=
+        GetIt.instance<UserPreferences>().get(widget.preference)) {
+      _binding.dispose();
+      _binding = PreferenceBinding(
+        GetIt.instance<PreferenceStore>(),
+        widget.preference,
+      );
+    }
   }
 
   @override
@@ -1175,6 +1197,7 @@ class MultiSelectPreferenceTile extends StatefulWidget {
   final Map<String, String> options;
   final String emptyLabel;
   final int? maxSelected;
+  final VoidCallback? onChanged;
 
   const MultiSelectPreferenceTile({
     super.key,
@@ -1185,6 +1208,7 @@ class MultiSelectPreferenceTile extends StatefulWidget {
     required this.options,
     required this.emptyLabel,
     this.maxSelected,
+    this.onChanged,
   });
 
   @override
@@ -1283,7 +1307,10 @@ class _MultiSelectPreferenceTileState extends State<MultiSelectPreferenceTile> {
       ...picked.where(result.contains),
       ...result.where((key) => !picked.contains(key)),
     ];
-    _binding.value = ordered.join(',');
+    final value = ordered.join(',');
+    if (value == _binding.value) return;
+    _binding.value = value;
+    widget.onChanged?.call();
   }
 }
 

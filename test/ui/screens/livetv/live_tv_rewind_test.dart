@@ -11,16 +11,20 @@ import 'package:playback_core/playback_core.dart';
 import 'package:server_core/server_core.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:moonfin/auth/models/user.dart';
+import 'package:moonfin/auth/repositories/user_repository.dart';
 import 'package:moonfin/data/models/aggregated_item.dart';
 import 'package:moonfin/data/services/log_service.dart';
 import 'package:moonfin/data/services/user_data_sync.dart';
 import 'package:moonfin/data/viewmodels/live_tv_guide_view_model.dart';
 import 'package:moonfin/l10n/app_localizations.dart';
 import 'package:moonfin/platform/pip_service.dart';
+import 'package:moonfin/preference/preference_constants.dart';
 import 'package:moonfin/preference/user_preferences.dart';
 import 'package:moonfin/ui/navigation/destinations.dart';
 import 'package:moonfin/ui/screens/livetv/live_tv_player_screen.dart';
 import 'package:moonfin/ui/screensaver/screensaver_controller.dart';
+import 'package:moonfin/ui/widgets/live_tv/channel_carousel.dart';
 import 'package:moonfin/util/platform_detection.dart';
 
 class _Client extends Mock implements MediaServerClient {}
@@ -67,6 +71,11 @@ class _Backend extends Fake implements PlayerBackend {
     double? fontSize,
     int? fontWeight,
     double? verticalOffset,
+    double? strokeScale,
+    int? shadowColor,
+    double? shadowOffset,
+    double? shadowBlur,
+    String? fontFamily,
   }) async {}
 }
 
@@ -77,6 +86,7 @@ class _Manager extends PlaybackManager {
   final seeks = <Duration>[];
   final playedChannelIds = <String>[];
   final resumes = <bool>[];
+  var stops = 0;
   final _bringup = StreamController<PlaybackBringupState>.broadcast();
 
   @override
@@ -100,6 +110,7 @@ class _Manager extends PlaybackManager {
     int? audioStreamIndex,
     int? subtitleStreamIndex,
     String? mediaSourceId,
+    bool pinMediaSource = false,
     bool audioSelectionExplicit = false,
     bool subtitleSelectionExplicit = false,
     bool enableDirectPlay = true,
@@ -107,6 +118,7 @@ class _Manager extends PlaybackManager {
     bool enableTranscoding = true,
     bool autoPlay = true,
     bool carryTrackSelections = false,
+    bool stopCurrentAsFinished = false,
   }) async {
     final id = (items.first as AggregatedItem).id;
     playedChannelIds.add(id);
@@ -144,7 +156,9 @@ class _Manager extends PlaybackManager {
   Future<void> pause() async => state.setPlaying(false);
 
   @override
-  Future<void> stop({bool userInitiated = true}) async {}
+  Future<void> stop({bool userInitiated = true}) async {
+    stops++;
+  }
 }
 
 // Issue #1189: a live stream that keeps a window, like an internet channel's
@@ -194,7 +208,19 @@ void main() {
       ..registerSingleton<MediaServerClient>(client)
       ..registerSingleton<ScreensaverController>(_Screensaver())
       ..registerSingleton<PipService>(PipService())
-      ..registerSingleton<LogService>(_Log());
+      ..registerSingleton<LogService>(_Log())
+      ..registerSingleton<UserRepository>(
+        UserRepository()..setCurrentUser(
+          PrivateUser(
+            id: 'u1',
+            name: 'Viewer',
+            serverId: 's1',
+            accessToken: 't',
+            lastUsed: DateTime(2026),
+            canManageLiveTv: true,
+          ),
+        ),
+      );
   });
 
   tearDown(() async {
@@ -354,6 +380,48 @@ void main() {
     expect(router.canPop(), isFalse);
   });
 
+  testWidgets('Stop ends the stream and goes back to the guide', (
+    tester,
+  ) async {
+    final router = await pumpRoutedPlayer(tester, Destinations.liveTvGuide);
+    expect(topLocation(router), Destinations.liveTvPlayer);
+
+    await pressUnmapped(tester, LogicalKeyboardKey.mediaStop);
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(manager.stops, 1);
+    expect(topLocation(router), Destinations.liveTvGuide);
+  });
+
+  testWidgets('Stop leaves even with the channel list open', (tester) async {
+    final liveTv = GetIt.instance<MediaServerClient>().liveTvApi;
+    when(
+      () => liveTv.getChannels(
+        sortBy: any(named: 'sortBy'),
+        sortOrder: any(named: 'sortOrder'),
+        fields: any(named: 'fields'),
+        enableTotalRecordCount: any(named: 'enableTotalRecordCount'),
+        userId: any(named: 'userId'),
+      ),
+    ).thenAnswer(
+      (_) async => const <String, dynamic>{
+        'Items': [
+          {'Id': 'ard', 'Name': 'Das Erste'},
+        ],
+      },
+    );
+    final router = await pumpRoutedPlayer(tester, Destinations.liveTvGuide);
+    await press(tester, LogicalKeyboardKey.arrowUp);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(ChannelCarousel), findsOneWidget);
+
+    await pressUnmapped(tester, LogicalKeyboardKey.mediaStop);
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(manager.stops, 1);
+    expect(topLocation(router), Destinations.liveTvGuide);
+  });
+
   testWidgets('Audio with one track or none says so', (tester) async {
     await pumpPlayer(tester);
     await pressUnmapped(tester, LogicalKeyboardKey.mediaAudioTrack);
@@ -448,6 +516,63 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('set to seek with the controls up, a press first shows them', (
+    tester,
+  ) async {
+    await GetIt.instance<UserPreferences>().set(
+      UserPreferences.appleTvClickpadSeekMode,
+      AppleTvClickpadSeekMode.controlsVisible,
+    );
+    backend.window = const LiveSeekWindow(start: Duration.zero, edge: twoHours);
+    manager.state.setPosition(twoHours);
+    await pumpPlayer(tester);
+    await hideControls(tester);
+
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(manager.seeks, isEmpty);
+    expect(find.byTooltip(l10n.liveTvJumpToLive), findsOneWidget);
+
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(manager.seeks, [twoHours - const Duration(seconds: 10)]);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('set to seek only while paused, playback never seeks', (
+    tester,
+  ) async {
+    await GetIt.instance<UserPreferences>().set(
+      UserPreferences.appleTvClickpadSeekMode,
+      AppleTvClickpadSeekMode.pausedOnly,
+    );
+    backend.window = const LiveSeekWindow(start: Duration.zero, edge: twoHours);
+    manager.state.setPosition(twoHours);
+    manager.state.setPlaying(true);
+    await pumpPlayer(tester);
+    await hideControls(tester);
+
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(manager.seeks, isEmpty);
+
+    await manager.pause();
+    await tester.pump();
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(manager.seeks, [twoHours - const Duration(seconds: 10)]);
+
+    // Resumed before the step lands, the next press drops it.
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    manager.state.setPlaying(true);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(manager.seeks, hasLength(1));
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('once in the buttons, left and right move between them', (
     tester,
   ) async {
@@ -481,7 +606,7 @@ void main() {
 
     backend.window = const LiveSeekWindow(start: Duration.zero, edge: twoHours);
     manager.state.setPosition(twoHours);
-    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
     expect(find.byTooltip(l10n.playerTooltipSeekBack), findsOneWidget);
 
     await press(tester, LogicalKeyboardKey.arrowRight);
@@ -489,6 +614,20 @@ void main() {
       FocusManager.instance.primaryFocus?.debugLabel,
       'LiveTvSkipForward',
     );
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the buttons join the row while paused', (tester) async {
+    await pumpPlayer(tester);
+    await manager.pause();
+    expect(find.byTooltip(l10n.liveTvJumpToLive), findsNothing);
+
+    // A paused stream's window keeps growing without a position update.
+    backend.window = const LiveSeekWindow(start: Duration.zero, edge: twoHours);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byTooltip(l10n.playerTooltipSeekBack), findsOneWidget);
+    expect(find.byTooltip(l10n.liveTvJumpToLive), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
   });
@@ -606,4 +745,58 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   });
+
+  testWidgets('the fullscreen button follows the window and leaves on close', (
+    tester,
+  ) async {
+    PlatformDetection.setTvMode(false);
+    const window = MethodChannel('window_manager');
+    var fullscreen = false;
+    final changes = <bool>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(window, (
+      call,
+    ) async {
+      switch (call.method) {
+        case 'isFullScreen':
+          return fullscreen;
+        case 'isMaximized':
+          return false;
+        case 'setFullScreen':
+          fullscreen = (call.arguments as Map)['isFullScreen'] as bool;
+          changes.add(fullscreen);
+      }
+      return null;
+    });
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        window,
+        null,
+      ),
+    );
+
+    await pumpPlayer(tester);
+    expect(find.byTooltip(l10n.playerTooltipEnterFullscreen), findsOneWidget);
+
+    // F11 is handled outside the player.
+    fullscreen = true;
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      window.name,
+      window.codec.encodeMethodCall(
+        const MethodCall('onEvent', {'eventName': 'enter-full-screen'}),
+      ),
+      (_) {},
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip(l10n.playerTooltipExitFullscreen));
+    await tester.pump();
+    expect(changes, [false]);
+
+    await tester.tap(find.byTooltip(l10n.playerTooltipEnterFullscreen));
+    await tester.pump();
+    expect(changes, [false, true]);
+    expect(find.byTooltip(l10n.playerTooltipExitFullscreen), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    expect(changes, [false, true, false]);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 }

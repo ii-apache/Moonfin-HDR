@@ -13,7 +13,10 @@ import 'package:playback_core/playback_core.dart';
 import '../preference/preference_constants.dart';
 import '../preference/user_preferences.dart';
 import '../util/auto_hdr_switcher.dart';
+import '../util/disk_free_space.dart';
 import '../util/platform_detection.dart';
+import '../util/trace.dart';
+import 'buffer_ahead.dart';
 import 'device_profile_builder.dart';
 import 'hdr_output_controller.dart';
 import 'known_defects.dart';
@@ -26,6 +29,7 @@ import 'mpv_frame_sampler.dart';
 import 'pending_subtitle_choice.dart';
 import 'secondary_subtitle_position.dart';
 import 'server_transcode_capabilities.dart';
+import 'subtitle_fonts.dart';
 
 class _ParsedMpvConfCacheEntry {
   final DateTime modified;
@@ -179,20 +183,32 @@ class _MediaKitDeviceProfileCapabilities {
   }
 }
 
+/// The loudest the app's own player volume goes, in percent. Windows and
+/// Linux play through mpv, which amplifies past full scale. The players on
+/// macOS and the web stop at 100.
+double get maxPlayerVolume =>
+    PlatformDetection.isWindows || PlatformDetection.isLinux
+    ? MediaKitPlayerBackend.maxVolume
+    : 100;
+
 class MediaKitPlayerBackend extends PlayerBackend
     with SubtitleDelayState, WidgetsBindingObserver
     implements
         SubtitleLoadingBackend,
         SecondarySubtitleBackend,
-        SecondarySubtitleAppearanceBackend {
+        SecondarySubtitleAppearanceBackend,
+        SavedAudioDelay {
   static const Duration _linuxHwdecFirstFrameTimeout = Duration(
     milliseconds: 1500,
   );
+  static const Duration _linuxPassthroughStartTimeout = Duration(seconds: 3);
   final Player _player;
   final VideoController? _videoController;
   final UserPreferences _prefs;
   final Future<void> Function(int handle)? _onNativeHandleReady;
-  final bool _hwDecodingEnabled;
+  bool _hwDecodingEnabled;
+  int _appliedBufferAhead = 0;
+  Map<String, String>? _mpvCacheDefaults;
 
   /// Owns the decision about native HDR output and the window it needs.
   /// Public so the playback info sheet can report what actually happened.
@@ -230,10 +246,31 @@ class MediaKitPlayerBackend extends PlayerBackend
 
   static bool _passthroughActive(UserPreferences prefs) {
     return passthroughCodecsFromSet(
-      prefs.resolvedPassthroughCodecs(),
+      passthroughCodecsFor(prefs),
       downmixToStereo: prefs.get(UserPreferences.downmixToStereo),
     ).isNotEmpty;
   }
+
+  /// mpv can't filter a bitstream, so Night Mode decodes passthrough tracks.
+  static Set<PassthroughCodec> passthroughCodecsFor(UserPreferences prefs) =>
+      _nightModeOn(prefs)
+      ? const <PassthroughCodec>{}
+      : prefs.resolvedPassthroughCodecs();
+
+  // The Android libmpv is built without acompressor and alimiter, so adding
+  // the filter there stops playback.
+  static bool _nightModeOn(UserPreferences prefs) =>
+      !PlatformDetection.isAndroid && prefs.get(UserPreferences.audioNightMode);
+
+  static const String _nightModeLabel = '@moonfin-night';
+
+  // ffmpeg wants linear values, so this is a -30 dB threshold, +10 dB of
+  // makeup, a 6 dB knee and a -1 dB limit. level=0 stops the limiter from
+  // raising the output back to full scale.
+  @visibleForTesting
+  static const String nightModeFilter =
+      '$_nightModeLabel:lavfi=[acompressor=threshold=0.0316:ratio=4:attack=5:'
+      'release=250:makeup=3.162:knee=2,alimiter=limit=0.891:level=0]';
 
   bool _isStale = false;
   // Held the way media_kit normalizes it, since that is what its playlist
@@ -308,6 +345,7 @@ class MediaKitPlayerBackend extends PlayerBackend
   Completer<void>? _secondaryPositionUpdate;
   StreamSubscription<Duration>? _secondaryPositionSub;
   Timer? _secondaryMetricsTimer;
+  Timer? _textureSizeTimer;
   static final _mpvSrtAlignment = RegExp(r'\\an([1-9])');
 
   @override
@@ -536,6 +574,126 @@ class MediaKitPlayerBackend extends PlayerBackend
     return Uri.decodeFull(a.path) == Uri.decodeFull(b.path);
   }
 
+  /// Null lets media_kit pick, which is `auto` on desktop and `auto-safe` on
+  /// Android, or `no` in an emulator.
+  static String? _controllerHwdec(bool enabled) => enabled
+      ? (PlatformDetection.isAndroid && PlatformDetection.isTV
+            ? 'auto-copy'
+            : (PlatformDetection.isLinux ? 'auto-safe' : null))
+      : 'no';
+
+  /// The backend lives as long as the app, so a toggle change has to reach mpv
+  /// when the next title opens. Null while the toggle hasn't moved, so a
+  /// fallback that turned hwdec off for the session isn't undone.
+  @visibleForTesting
+  static String? hwdecForToggle({
+    required bool applied,
+    required bool enabled,
+  }) {
+    if (enabled == applied) return null;
+    return _controllerHwdec(enabled) ??
+        (PlatformDetection.isAndroid ? 'auto-safe' : 'auto');
+  }
+
+  static const _bufferAheadKeys = [
+    'cache-secs',
+    'demuxer-readahead-secs',
+    'demuxer-max-bytes',
+    'cache-on-disk',
+    'demuxer-cache-dir',
+  ];
+
+  // Sizes a choice when the server doesn't name the source's bitrate, high
+  // enough that a remux still fits its seconds.
+  static const _bufferAheadPeakBitrate = 120 * 1000 * 1000;
+
+  /// mpv's cache options for a buffer ahead choice. What fits in mpv's own
+  /// byte limit stays in memory. Past that the cache moves to disk, capped at
+  /// a quarter of free storage. 0 puts back [defaults].
+  @visibleForTesting
+  static Map<String, String> mpvBufferAheadOptions({
+    required int seconds,
+    required Map<String, String> defaults,
+    int? bitrate,
+    int? freeBytes,
+    String? cacheDir,
+  }) {
+    if (seconds == 0) return defaults;
+    final options = {
+      ...defaults,
+      if (seconds > 0) ...{
+        'cache-secs': '$seconds',
+        'demuxer-readahead-secs': '$seconds',
+      },
+    };
+    final memoryBytes = int.tryParse(defaults['demuxer-max-bytes'] ?? '') ?? 0;
+    final capBytes = freeBytes == null ? null : freeBytes ~/ 4;
+    final bitsPerSecond = bitrate != null && bitrate > 0
+        ? bitrate
+        : _bufferAheadPeakBitrate;
+    // A quarter over the average leaves room for the peaks of a VBR file.
+    final bytesPerSecond = bitsPerSecond * 5 ~/ 32;
+    final wanted = seconds == bufferAheadWhole
+        ? capBytes
+        : seconds * bytesPerSecond;
+    if (cacheDir == null ||
+        capBytes == null ||
+        wanted == null ||
+        wanted <= memoryBytes) {
+      return options;
+    }
+    return {
+      ...options,
+      'demuxer-max-bytes': '${wanted < capBytes ? wanted : capBytes}',
+      'cache-on-disk': 'yes',
+      'demuxer-cache-dir': cacheDir,
+    };
+  }
+
+  /// Sets mpv's read-ahead for the source about to open, and reports whether
+  /// anything changed.
+  Future<bool> _applyBufferAhead(Map<dynamic, dynamic> payload) async {
+    final native = _player.platform;
+    if (native is! NativePlayer) return false;
+    // Live, audio and server transcodes keep mpv's own buffer.
+    final path = Uri.tryParse(payload['url']?.toString() ?? '')?.path ?? '';
+    final seconds =
+        payload['isLive'] == true ||
+            payload['mediaType'] != 'video' ||
+            path.endsWith('.m3u8')
+        ? 0
+        : bufferAheadSeconds(_prefs.get(UserPreferences.bufferAhead));
+    if (seconds == _appliedBufferAhead) return false;
+    final defaults = _mpvCacheDefaults ??= {
+      for (final key in _bufferAheadKeys)
+        key: await _tryNativeGetProperty(native, key) ?? '',
+    };
+    String? cacheDir;
+    int? freeBytes;
+    if (seconds != 0) {
+      try {
+        final cache = await getApplicationCacheDirectory();
+        cacheDir = '${cache.path}${Platform.pathSeparator}mpv-buffer-ahead';
+        await Directory(cacheDir).create(recursive: true);
+        freeBytes = await availableDiskSpaceBytes(cacheDir);
+      } catch (_) {
+        cacheDir = null;
+      }
+    }
+    final options = mpvBufferAheadOptions(
+      seconds: seconds,
+      defaults: defaults,
+      bitrate: (payload['sourceBitrate'] as num?)?.toInt(),
+      freeBytes: freeBytes,
+      cacheDir: cacheDir,
+    );
+    for (final option in options.entries) {
+      await _nativeSetProperty(native, option.key, option.value);
+    }
+    _appliedBufferAhead = seconds;
+    return true;
+  }
+
   static Future<void> _nativeSetProperty(
     Object native,
     String key,
@@ -587,6 +745,9 @@ class MediaKitPlayerBackend extends PlayerBackend
   static bool get _useLibass =>
       PlatformDetection.isAndroid || PlatformDetection.isIOS;
 
+  /// mpv amplifies past 100, but its own default ceiling is 130.
+  static const double maxVolume = 150;
+
   // libass needs a font with CJK glyphs bundled or Asian subtitles show as
   // tofu. The family name has to match the font's internal name.
   static const String _libassFontAsset = 'assets/fonts/NotoSansCJK-Regular.otf';
@@ -605,7 +766,12 @@ class MediaKitPlayerBackend extends PlayerBackend
     this._onNativeHandleReady,
     this._hwDecodingEnabled,
   ) {
+    final controller = _videoController;
+    if (PlatformDetection.isLinux && controller != null) {
+      hdrOutput.window.bindSurface(controller);
+    }
     _liveStartupObserverReady = _installLiveStartupObserver();
+    unawaited(_installAudioFormatObserver());
     _secondaryControlsReady = _probeSecondaryControls();
     _letterboxHost = _MediaKitLetterboxHost(this);
     _letterboxCropper = MpvLetterboxCropper(
@@ -617,7 +783,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     // Sizing the texture to the crop lets the picture fit any window.
     if (!PlatformDetection.useNativeVideoSurface) {
       _letterboxGeometrySub = _letterboxCropper.geometryStream.listen(
-        (geometry) => unawaited(_sizeTextureToCrop(geometry)),
+        (_) => unawaited(_sizeTexture()),
       );
     }
     _prefs.addListener(_onPreferencesChanged);
@@ -629,13 +795,6 @@ class MediaKitPlayerBackend extends PlayerBackend
     });
     _videoParamsSub = _player.stream.videoParams.listen(_onVideoParams);
     hdrOutput.status.addListener(_refreshSubtitleFontSize);
-    if (PlatformDetection.isLinux) {
-      // Linux has no playback info overlay for this yet, so the journal is
-      // where a black picture gets traced from.
-      hdrOutput.status.addListener(
-        () => debugPrint('hdr_video: output ${hdrOutput.status.value.name}'),
-      );
-    }
     _secondaryPositionSub = _player.stream.position.listen((_) {
       if (_secondarySubtitleRequested && supportsSecondarySubtitlePosition) {
         unawaited(_refreshStackedSecondaryPosition());
@@ -645,9 +804,23 @@ class MediaKitPlayerBackend extends PlayerBackend
 
   @override
   void didChangeMetrics() {
-    if (_isDisposed || !_secondarySubtitleRequested) return;
-    // mpv's OSD dimensions may settle after Flutter reports the new viewport.
-    // Debounce resize events so a paused player still recomputes wrapping.
+    if (_isDisposed) return;
+    // A window drag reports every step, and each new size rebuilds the
+    // texture, so only the size it settles on is applied.
+    if (_videoController != null &&
+        (PlatformDetection.isWindows || PlatformDetection.isLinux)) {
+      _textureSizeTimer?.cancel();
+      _textureSizeTimer = Timer(const Duration(milliseconds: 250), () {
+        if (!_isDisposed) unawaited(_sizeTexture());
+      });
+    }
+    _scheduleSecondaryRemeasure();
+  }
+
+  /// mpv's OSD dimensions may settle after Flutter reports the new viewport.
+  /// Debounce resize events so a paused player still recomputes wrapping.
+  void _scheduleSecondaryRemeasure() {
+    if (!_secondarySubtitleRequested) return;
     _secondaryMetricsTimer?.cancel();
     _secondaryMetricsTimer = Timer(const Duration(milliseconds: 100), () {
       if (!_isDisposed) unawaited(_refreshStackedSecondaryPosition(force: true));
@@ -659,11 +832,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     Future<void> Function(int handle)? onNativeHandleReady,
   }) {
     final hwDecodingEnabled = prefs.get(UserPreferences.hardwareDecoding);
-    final String? hwdec = hwDecodingEnabled
-        ? (PlatformDetection.isAndroid && PlatformDetection.isTV
-              ? 'auto-copy'
-              : (PlatformDetection.isLinux ? 'auto-safe' : null))
-        : 'no';
+    final hwdec = _controllerHwdec(hwDecodingEnabled);
 
     final player = MpvPlayerRegistry.instance.create(
       configuration: PlayerConfiguration(
@@ -684,6 +853,8 @@ class MediaKitPlayerBackend extends PlayerBackend
       // re-open the stream until the read gives up, so this bounds how long a
       // resume can sit frozen.
       _nativeSetProperty(platform, 'network-timeout', '20');
+      // Before the custom mpv.conf, so a volume-max there still wins.
+      _nativeSetProperty(platform, 'volume-max', maxVolume.toStringAsFixed(0));
       // mpv stops reading ahead at 150MiB, which a high bitrate remux burns
       // through in seconds, so bursty networks stutter. A larger demuxer
       // budget keeps a real runway on desktop, but a filled 256MiB cache on
@@ -692,6 +863,10 @@ class MediaKitPlayerBackend extends PlayerBackend
       if (!PlatformDetection.isAndroid && !PlatformDetection.isIOS) {
         _nativeSetProperty(platform, 'demuxer-max-bytes', '256MiB');
       }
+      // mpv builds with libcurl read http through it, which has no read
+      // timeout and ignores network-timeout and the reconnect options below,
+      // so a resume on a stalled connection can sit frozen.
+      _nativeSetProperty(platform, 'curl-enabled', 'no');
       _nativeSetProperty(
         platform,
         'stream-lavf-o',
@@ -755,6 +930,8 @@ class MediaKitPlayerBackend extends PlayerBackend
           enableHardwareAcceleration:
               !(PlatformDetection.isIOS &&
                   PlatformDetection.iosMajorVersion >= 26),
+          // Lets the video move onto a Wayland subsurface for native HDR.
+          surfaceOutput: PlatformDetection.supportsNativeHdrWindow,
         ),
       );
     }
@@ -887,6 +1064,14 @@ class MediaKitPlayerBackend extends PlayerBackend
   Future<void> play(
     dynamic mediaItem, {
     Duration startPosition = Duration.zero,
+  }) => traceAsync(
+    'mf.player.open',
+    () => _play(mediaItem, startPosition: startPosition),
+  );
+
+  Future<void> _play(
+    dynamic mediaItem, {
+    required Duration startPosition,
   }) async {
     final payload = mediaItem is Map ? mediaItem : const <String, dynamic>{};
     final autoPlay = payload['autoPlay'] != false;
@@ -931,6 +1116,12 @@ class MediaKitPlayerBackend extends PlayerBackend
     await _notifyNativeHandleReady();
     await _configureAppleMobileLibassFont();
     await _configureAndroidLibassFonts();
+    if (_player.platform is NativePlayer) {
+      await _writeSubtitleFont(
+        _player.platform as NativePlayer,
+        _lastFontFamily ?? _prefs.get(UserPreferences.subtitlesFont),
+      );
+    }
     await _applyAudioPassthroughOptions();
     // Applied once and before the custom mpv.conf, which is only re-applied
     // when it changes, so the user's own values still win.
@@ -938,13 +1129,55 @@ class MediaKitPlayerBackend extends PlayerBackend
         (PlatformDetection.isWindows || PlatformDetection.isLinux) &&
         _player.platform is NativePlayer) {
       _desktopRenderQualityApplied = true;
-      await _applyDesktopRenderQuality(_player.platform as NativePlayer);
+      final native = _player.platform as NativePlayer;
+      await _applyDesktopRenderQuality(native);
+      // libmpv starts without a config folder, so mpv has nowhere to keep
+      // compiled shaders and builds them all again for each new renderer. On
+      // Windows that holds the native window's first frame back by ~175 ms.
+      if (PlatformDetection.isWindows) {
+        try {
+          final support = await getApplicationSupportDirectory();
+          await _nativeSetProperty(
+            native,
+            'gpu-shader-cache-dir',
+            '${support.path}\\mpv-shader-cache',
+          );
+        } catch (_) {}
+      }
     }
-    await _applyCustomMpvConfIfEnabled();
+    final hwDecodingEnabled = _prefs.get(UserPreferences.hardwareDecoding);
+    final hwdec = hwdecForToggle(
+      applied: _hwDecodingEnabled,
+      enabled: hwDecodingEnabled,
+    );
+    if (hwdec != null) {
+      _hwDecodingEnabled = hwDecodingEnabled;
+      // The native surface sets hwdec itself each time it attaches.
+      final native = _player.platform;
+      if (!_useNativeSurface && native is NativePlayer) {
+        await _nativeSetProperty(native, 'hwdec', hwdec);
+      }
+    }
+    final bufferAheadChanged = await _applyBufferAhead(payload);
+    // A hwdec or cache line in the user's mpv.conf still wins over these.
+    await _applyCustomMpvConfIfEnabled(
+      force: hwdec != null || bufferAheadChanged,
+    );
+    await _applyNightMode();
     await _applyAssOverrideMode();
 
     if (_player.platform is NativePlayer) {
       final native = _player.platform as NativePlayer;
+      // A growing recording's playlist has no end, so FFmpeg would open it
+      // three segments from the newest one instead of at the start.
+      await _nativeCommand(native, [
+        'change-list', 'demuxer-lavf-o', 'remove', 'live_start_index',
+      ]);
+      if (payload['declaredDurationMs'] is num) {
+        await _nativeCommand(native, [
+          'change-list', 'demuxer-lavf-o', 'append', 'live_start_index=0',
+        ]);
+      }
       await _nativeSetProperty(native, 'sid', 'auto');
       await _nativeSetProperty(native, 'secondary-sid', 'no');
       await _nativeSetProperty(native, 'sub-visibility', 'yes');
@@ -952,6 +1185,8 @@ class MediaKitPlayerBackend extends PlayerBackend
       // which strips ASS styling on desktop, so always turn it back on.
       await _nativeSetProperty(native, 'sub-ass', 'yes');
     }
+    // mpv starts with no delay, so the saved one goes in before the file plays.
+    await _applyAudioDelay();
 
     if (!_ownsPlayback(generation)) return;
 
@@ -992,6 +1227,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     }
     _updateStaleState();
     await _applyLinuxHwdecFallbackIfNeeded(media, openPaused: openPaused);
+    unawaited(_applyLinuxPassthroughFallbackIfNeeded(generation));
     if (!_useLibass) {
       _enableNativeSubtitleRendering();
     }
@@ -1072,10 +1308,11 @@ class MediaKitPlayerBackend extends PlayerBackend
       // check belonged to a window that is gone, and reading the new one
       // mid-handover would tear it down.
       if (!hdrOutput.isEngaged || hdrOutput.window.handle != handle) return;
-      if (await _tryNativeGetProperty(native, 'current-vo') != 'gpu-next') {
-        // mpv would not build gpu-next on the window before the file opened.
-        // Fall back to engaging now that it has, as before.
-        debugPrint('[HDR] gpu-next refused before open; retrying after load');
+      if (await _tryNativeGetProperty(native, 'current-vo') !=
+          _nativeWindowVo) {
+        // mpv would not build its renderer on the window before the file
+        // opened. Fall back to engaging now that it has, as before.
+        debugPrint('[HDR] renderer refused before open; retrying after load');
         await _queueNativeRelease(_standDownNativeWindow);
       }
     }
@@ -1206,7 +1443,10 @@ class MediaKitPlayerBackend extends PlayerBackend
   void _onVideoParams(VideoParams params) {
     final loaded = params.gamma != null || params.primaries != null;
     _decodedVideoParams = loaded ? params : null;
-    if (loaded) _refreshSubtitleFontSize();
+    if (loaded) {
+      _refreshSubtitleFontSize();
+      unawaited(_sizeTexture());
+    }
     if (!loaded || !PlatformDetection.supportsNativeHdrWindow) return;
     final status = hdrOutput.status.value;
     final engagedCheckDue =
@@ -1364,6 +1604,9 @@ class MediaKitPlayerBackend extends PlayerBackend
   /// callers can fall back to the session-level status.
   Future<bool?> isCurrentOutputHdr() async {
     if (!hdrOutput.isEngaged) return null;
+    // media_kit tags the surface for the compositor's preferred description
+    // and says what it settled on; there is no display state to ask for.
+    if (PlatformDetection.isLinux) return _videoController?.surfaceHdr.value;
     final native = _player.platform;
     if (native is! NativePlayer) return null;
     final (displayHdr, outputtingHdr) = await _readHdrOutputState(native);
@@ -1443,6 +1686,9 @@ class MediaKitPlayerBackend extends PlayerBackend
     int handle, {
     bool fileLoaded = true,
   }) async {
+    // Linux keeps the render context: no `vo` swap, so the subtitle track and
+    // the options (a custom mpv.conf included) stay as the texture had them.
+    if (PlatformDetection.isLinux) return hdrOutput.window.attach();
     // Swapping the video output tears down mpv's subtitle renderer and drops
     // the active track, so the selection is carried across by hand on every
     // path - re-selecting in the menu would not bring it back.
@@ -1457,12 +1703,8 @@ class MediaKitPlayerBackend extends PlayerBackend
       // mini player go on using them after the native path hands back.
       await _captureNativeRenderState(native);
 
-      if (PlatformDetection.isLinux) {
-        await _prepareLinuxVideoWindow(native);
-      } else {
-        await _nativeSetProperty(native, 'wid', handle.toString());
-        await _nativeSetProperty(native, 'gpu-api', 'd3d11');
-      }
+      await _nativeSetProperty(native, 'wid', handle.toString());
+      await _nativeSetProperty(native, 'gpu-api', 'd3d11');
       // Before `vo`, not after: the swapchain colorspace is negotiated at
       // creation.
       await _applyPassthroughHint(native, displayHdr: await displayHdr);
@@ -1569,6 +1811,8 @@ class MediaKitPlayerBackend extends PlayerBackend
   /// slowly. A display changed behind the app's back is not covered; that
   /// needs watching, which belongs on the runner's position heartbeat.
   void refreshNativeHdrForDisplayState() {
+    // media_kit follows the compositor's preferred description itself.
+    if (PlatformDetection.isLinux) return;
     if (!hdrOutput.isEngaged && !hdrOutput.status.value.isRevisitable) return;
     _scheduleDisplayRenegotiation(const Duration(milliseconds: 1500));
   }
@@ -1678,10 +1922,14 @@ class MediaKitPlayerBackend extends PlayerBackend
   /// points at a window about to be destroyed. The vo swap also drops mpv's
   /// subtitle renderer, so [sid] carries the active track across.
   Future<void> _restoreTexturePath(NativePlayer native, {String? sid}) async {
+    if (PlatformDetection.isLinux) {
+      // The render context and the subtitle renderer stay as they were, and
+      // media_kit puts back the target-* options it set.
+      await hdrOutput.window.detach();
+      return;
+    }
     try {
-      if (!PlatformDetection.isLinux) {
-        await _nativeSetProperty(native, 'wid', '0');
-      }
+      await _nativeSetProperty(native, 'wid', '0');
       // Survives the vo swap, so clear it rather than promise passthrough
       // into media_kit's 8-bit texture.
       await _applyPassthroughHint(native, displayHdr: false);
@@ -1696,27 +1944,10 @@ class MediaKitPlayerBackend extends PlayerBackend
     }
   }
 
-  /// Linux has no window to hand mpv: with no `wid`, gpu-next opens its own
-  /// Wayland toplevel. It opens full screen under the app id
-  /// `moonfin-video`, which a KWin rule keeps below Moonfin and out of focus,
-  /// so the see-through Moonfin window stays on top and keeps every key -
-  /// the same arrangement as the Windows default. mpv's own key and mouse
-  /// handling is off so nothing reaches it even before the rule exists.
-  Future<void> _prepareLinuxVideoWindow(NativePlayer native) async {
-    await _tryNativeSetProperty(native, 'wayland-app-id', 'moonfin-video');
-    await _tryNativeSetProperty(native, 'title', 'Moonfin video');
-    await _nativeSetProperty(native, 'gpu-api', 'vulkan');
-    await _tryNativeSetProperty(native, 'fullscreen', 'yes');
-    await _tryNativeSetProperty(native, 'input-vo-keyboard', 'no');
-    await _tryNativeSetProperty(native, 'input-cursor', 'no');
-    await _tryNativeSetProperty(native, 'cursor-autohide', 'always');
-  }
-
   /// Everything the native handover overwrites that outlives it: `gpu-api`
   /// plus the keys [_applyDesktopRenderQuality] replaces.
   static const List<String> _nativeRenderStateKeys = [
     'gpu-api',
-    'fullscreen',
     'dither',
     'dither-depth',
     'scale',
@@ -1784,7 +2015,7 @@ class MediaKitPlayerBackend extends PlayerBackend
   }) async {
     final on = displayHdr ?? _passthroughHintOn;
     _passthroughHintOn = on;
-    // mpv 0.40+ defaults the mode to `target`, which adapts to the monitor's
+    // mpv 0.41+ defaults the mode to `target`, which adapts to the monitor's
     // EDID and leaves weak-HDR panels dim and double-tone-mapped. `source`
     // passes the stream's own metadata. Older builds ignore the write.
     await _nativeSetProperty(native, 'target-colorspace-hint-mode', 'source');
@@ -1794,6 +2025,12 @@ class MediaKitPlayerBackend extends PlayerBackend
       on ? 'yes' : 'no',
     );
   }
+
+  /// The renderer mpv runs while the native window has it: gpu-next on the
+  /// Windows swapchain, and on Linux the render API it already ran for the
+  /// texture.
+  static String get _nativeWindowVo =>
+      PlatformDetection.isLinux ? 'libmpv' : 'gpu-next';
 
   /// Re-applies a custom mpv.conf so its values win over the renderer's,
   /// except `target-colorspace-hint=yes` on a display not in HDR mode, where
@@ -1838,6 +2075,11 @@ class MediaKitPlayerBackend extends PlayerBackend
     if (openPaused) {
       return;
     }
+    // The surface renders instead of the texture, so the texture's first
+    // frame never comes and would read as a decoder failure.
+    if (hdrOutput.isEngaged) {
+      return;
+    }
     if (_prefs.get(UserPreferences.customMpvConfEnabled)) {
       return;
     }
@@ -1847,6 +2089,8 @@ class MediaKitPlayerBackend extends PlayerBackend
       );
       return;
     } on TimeoutException {
+      // Engaged while this was waiting.
+      if (hdrOutput.isEngaged) return;
       var hasVideoTrack = _player.state.tracks.video.isNotEmpty;
       if (!hasVideoTrack) {
         try {
@@ -1871,6 +2115,91 @@ class MediaKitPlayerBackend extends PlayerBackend
         await _player.play();
       } catch (_) {}
     } catch (_) {}
+  }
+
+  /// A PipeWire output that can't take a bitstream leaves the audio silent:
+  /// the bundled mpv 0.37 has no SPDIF in its PipeWire driver and can stall
+  /// at the start, and 0.41 keeps reopening an output that refuses the format
+  /// while the video plays on. Decoding the track brings the sound back.
+  /// audio-spdif then stays empty until the passthrough settings change, so
+  /// the next file doesn't go silent the same way.
+  Future<void> _applyLinuxPassthroughFallbackIfNeeded(int generation) async {
+    if (!PlatformDetection.isLinux ||
+        !_prefs.get(UserPreferences.passthroughSilentFallback)) {
+      return;
+    }
+    final spdif = _appliedAudioPassthroughProperties?['audio-spdif'] ?? '';
+    if (spdif.isEmpty) return;
+    final native = _player.platform;
+    if (native is! NativePlayer) return;
+    // Only the latest check counts, so a quick second track switch isn't
+    // judged by the first switch's timer.
+    final check = ++_linuxPassthroughCheck;
+    String? format;
+    // mpv has no audio position while no output plays the bitstream. A seek
+    // or a reopened output only clears it for a moment, so check twice.
+    for (final wait in const [
+      _linuxPassthroughStartTimeout,
+      Duration(milliseconds: 500),
+    ]) {
+      await Future<void>.delayed(wait);
+      if (!_ownsPlayback(generation) || check != _linuxPassthroughCheck) {
+        return;
+      }
+      format = await _tryNativeGetProperty(native, 'audio-params/format');
+      if (format == null || !format.startsWith('spdif')) return;
+      if (_player.state.buffering) {
+        // mpv leaves a cache pause by itself, with no resume or track switch
+        // to start another check, so check again once it has.
+        try {
+          await _player.stream.buffering.firstWhere((b) => !b);
+        } catch (_) {
+          return;
+        }
+        if (check == _linuxPassthroughCheck) {
+          unawaited(_applyLinuxPassthroughFallbackIfNeeded(generation));
+        }
+        return;
+      }
+      if (await _tryNativeGetProperty(native, 'pause') != 'no' ||
+          await _tryNativeGetProperty(native, 'paused-for-cache') != 'no' ||
+          await _tryNativeGetProperty(native, 'audio-pts') != null) {
+        return;
+      }
+      // A slow start also has no audio position yet, but its output is open
+      // and the video waits for it. Silent output either plays the video on
+      // (0.41) or stalls with no output at all (0.37).
+      if (await _tryNativeGetProperty(native, 'core-idle') != 'no' &&
+          await _tryNativeGetProperty(native, 'current-ao') != null) {
+        return;
+      }
+    }
+    if (!_ownsPlayback(generation) ||
+        check != _linuxPassthroughCheck ||
+        !_prefs.get(UserPreferences.passthroughSilentFallback)) {
+      return;
+    }
+    debugPrint('[audio] $format output never played, decoding instead');
+    await _nativeSetProperty(native, 'audio-spdif', '');
+    // Before mpv 0.41, audio-spdif only takes effect once the audio decoder
+    // is recreated, which selecting the track again does. Queued with
+    // setAudioTrack so a track the viewer picks meanwhile isn't undone.
+    await _queueAudioTrackChange(() async {
+      final aid = await _tryNativeGetProperty(native, 'aid');
+      if (aid == null || !_ownsPlayback(generation)) return;
+      await _nativeSetProperty(native, 'aid', 'no');
+      await _nativeSetProperty(native, 'aid', aid);
+    });
+  }
+
+  int _linuxPassthroughCheck = 0;
+
+  Future<void> _audioTrackChanges = Future<void>.value();
+
+  Future<void> _queueAudioTrackChange(Future<void> Function() change) {
+    final next = _audioTrackChanges.then((_) => change());
+    _audioTrackChanges = next.catchError((_) {});
+    return next;
   }
 
   /// Maps the effective passthrough codec set to mpv spdif names. Downmixing
@@ -1927,7 +2256,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     try {
       final native = _player.platform as NativePlayer;
       final properties = passthroughMpvPropertiesFromSet(
-        _prefs.resolvedPassthroughCodecs(),
+        passthroughCodecsFor(_prefs),
         downmixToStereo: _prefs.get(UserPreferences.downmixToStereo),
         // Windows needs exclusive mode to bitstream. PipeWire can't link an
         // exclusive stream while anything else plays, so Linux goes silent.
@@ -1937,6 +2266,8 @@ class MediaKitPlayerBackend extends PlayerBackend
       if (mapEquals(_appliedAudioPassthroughProperties, properties)) {
         return;
       }
+      // A check still sampling would judge, and clear, the old setting.
+      ++_linuxPassthroughCheck;
 
       var allApplied = true;
 
@@ -1966,21 +2297,61 @@ class MediaKitPlayerBackend extends PlayerBackend
       } else {
         _appliedAudioPassthroughProperties = null;
       }
+      // The new setting can be just as silent, so check it again.
+      unawaited(_applyLinuxPassthroughFallbackIfNeeded(_playbackGeneration));
     } catch (_) {}
   }
 
-  Future<void> _sizeTextureToCrop(MpvCropGeometry? geometry) async {
+  /// Sizes the video texture to the crop, and on desktop to no more than the
+  /// window shows. mpv otherwise draws at the source size, so a 4K title in
+  /// a 1080p window renders four times the pixels Flutter then scales away.
+  Future<void> _sizeTexture() async {
     final controller = _videoController;
     if (controller == null || _isDisposed) return;
+    final crop = _letterboxCropper.geometry?.rect;
+    (int?, int?) size = (crop?.w, crop?.h);
+    final params = _decodedVideoParams;
+    // mpv reports the stored size; a quarter turn shows it the other way up.
+    final turned = params?.rotate == 90 || params?.rotate == 270;
+    final width = crop?.w ?? (turned ? params?.dh : params?.dw);
+    final height = crop?.h ?? (turned ? params?.dw : params?.dh);
+    final window = PlatformDispatcher.instance.implicitView?.physicalSize;
+    if ((PlatformDetection.isWindows || PlatformDetection.isLinux) &&
+        width != null &&
+        height != null &&
+        window != null) {
+      // A minimised window has no size; keep the texture until it's back.
+      if (window.isEmpty) return;
+      size =
+          cappedTextureSize(width: width, height: height, window: window) ??
+          size;
+    }
     try {
-      await controller.setSize(
-        width: geometry?.rect.w,
-        height: geometry?.rect.h,
-      );
+      await controller.setSize(width: size.$1, height: size.$2);
     } catch (_) {
       // The controller can be torn down while a resize is in flight.
     }
     _refreshSubtitleFontSize();
+    // The font size can change with the window's shape, after the resize's
+    // own measurement, and nothing measures again while paused.
+    _scheduleSecondaryRemeasure();
+  }
+
+  /// The smallest texture that still covers [window], or null when the
+  /// source is no bigger than that. Covering rather than fitting means Zoom
+  /// to Fill and Stretch never have to enlarge it.
+  @visibleForTesting
+  static (int, int)? cappedTextureSize({
+    required int width,
+    required int height,
+    required Size window,
+  }) {
+    if (width <= 0 || height <= 0 || window.isEmpty) return null;
+    final scaleX = window.width / width;
+    final scaleY = window.height / height;
+    final scale = scaleX > scaleY ? scaleX : scaleY;
+    if (scale >= 1) return null;
+    return ((width * scale).round(), (height * scale).round());
   }
 
   Future<void> _configureLetterboxCropper() async {
@@ -1997,6 +2368,10 @@ class MediaKitPlayerBackend extends PlayerBackend
     }
 
     unawaited(_configureLetterboxCropper());
+    // The player shows a changed saved delay right away, so apply it now too.
+    if (audioDelayBaseSeconds != _appliedAudioDelayBaseSeconds) {
+      unawaited(_applyAudioDelay());
+    }
 
     if (_audioPassthroughApplyInProgress) {
       _audioPassthroughApplyQueued = true;
@@ -2005,6 +2380,15 @@ class MediaKitPlayerBackend extends PlayerBackend
 
     _audioPassthroughApplyInProgress = true;
     unawaited(_drainAudioPassthroughApplyQueue());
+  }
+
+  Future<void> _applyNightMode() async {
+    final native = _player.platform;
+    if (native is! NativePlayer) return;
+    await _nativeCommand(native, ['af', 'remove', _nightModeLabel]);
+    if (_nightModeOn(_prefs)) {
+      await _nativeCommand(native, ['af', 'add', nightModeFilter]);
+    }
   }
 
   Future<void> _drainAudioPassthroughApplyQueue() async {
@@ -2066,6 +2450,7 @@ class MediaKitPlayerBackend extends PlayerBackend
         UserPreferences.customMpvConfUnsafeAdvanced,
       );
 
+      var replacedAf = false;
       for (final parsed in parsedEntries) {
         final key = parsed.$1;
         final value = parsed.$2;
@@ -2084,7 +2469,14 @@ class MediaKitPlayerBackend extends PlayerBackend
         try {
           await _nativeSetProperty(native, key, value);
         } catch (_) {}
+        if (key == 'af') replacedAf = true;
       }
+      // An af line replaces the whole chain, so the night filter has to go
+      // back on.
+      if (replacedAf) await _applyNightMode();
+      // The surface is tagged for the targets media_kit set, and a target-*
+      // line here would have mpv render for different ones.
+      if (PlatformDetection.isLinux) await hdrOutput.window.retarget();
 
       _appliedCustomMpvConfPath = path;
       _appliedCustomMpvConfMtime = stat.modified;
@@ -2105,15 +2497,9 @@ class MediaKitPlayerBackend extends PlayerBackend
     }
 
     final content = await file.readAsString();
-    final entries = <(String, String)>[];
-    for (final rawLine in content.split('\n')) {
-      final parsed = _parseMpvConfLine(rawLine);
-      if (parsed != null) {
-        entries.add(parsed);
-      }
-    }
-
-    final immutable = List<(String, String)>.unmodifiable(entries);
+    final immutable = List<(String, String)>.unmodifiable(
+      parseMpvConf(content),
+    );
     _parsedMpvConfCache[path] = _ParsedMpvConfCacheEntry(
       modified: modified,
       length: length,
@@ -2146,12 +2532,33 @@ class MediaKitPlayerBackend extends PlayerBackend
     return null;
   }
 
-  (String, String)? _parseMpvConfLine(String line) {
-    final trimmed = line.trim();
-    if (trimmed.isEmpty || trimmed.startsWith('#') || trimmed.startsWith(';')) {
-      return null;
+  @visibleForTesting
+  static List<(String, String)> parseMpvConf(String content) {
+    final entries = <(String, String)>[];
+    var inProfile = false;
+    for (final rawLine in content.split('\n')) {
+      final line = rawLine.trim();
+      // Keys under [name] belong to an mpv profile, which only applies when
+      // that profile is used. [default] or [] goes back to the top level.
+      // Like mpv, the name runs to the first ], before any # comment.
+      final close = line.startsWith('[') ? line.indexOf(']') : -1;
+      if (close > 0) {
+        final name = line.substring(1, close);
+        inProfile = name.isNotEmpty && name != 'default';
+        continue;
+      }
+      if (inProfile) continue;
+      final parsed = _parseMpvConfLine(line);
+      if (parsed != null) {
+        entries.add(parsed);
+      }
     }
-    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return entries;
+  }
+
+  static (String, String)? _parseMpvConfLine(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty || trimmed.startsWith('#')) {
       return null;
     }
 
@@ -2183,6 +2590,12 @@ class MediaKitPlayerBackend extends PlayerBackend
 
     var key = rawKey.toLowerCase();
     var value = (rawValue == null || rawValue.isEmpty) ? 'yes' : rawValue;
+    // mpv drops one pair of quotes around a value.
+    if (value.length >= 2 &&
+        (value[0] == '"' || value[0] == "'") &&
+        value.endsWith(value[0])) {
+      value = value.substring(1, value.length - 1);
+    }
 
     if (key.startsWith('no-') && (rawValue == null || rawValue.isEmpty)) {
       key = key.substring(3);
@@ -2192,7 +2605,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     return (key, value);
   }
 
-  String _stripInlineComment(String input) {
+  static String _stripInlineComment(String input) {
     var inSingleQuote = false;
     var inDoubleQuote = false;
     for (var i = 0; i < input.length; i++) {
@@ -2205,7 +2618,7 @@ class MediaKitPlayerBackend extends PlayerBackend
         inSingleQuote = !inSingleQuote;
         continue;
       }
-      if (!inSingleQuote && !inDoubleQuote && (ch == '#' || ch == ';')) {
+      if (!inSingleQuote && !inDoubleQuote && ch == '#') {
         return input.substring(0, i).trimRight();
       }
     }
@@ -2262,6 +2675,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     'video-sync',
     'tone-mapping',
     'tone-mapping-param',
+    // Removed in mpv 0.37, but Android still bundles a 0.36 build.
     'tone-mapping-mode',
     'gamut-mapping-mode',
     'target-trc',
@@ -2274,13 +2688,10 @@ class MediaKitPlayerBackend extends PlayerBackend
     'target-colorspace-hint',
     'target-colorspace-hint-mode',
     'hdr-compute-peak',
-    // Tone-mapping tuning for gpu-next's own HDR window.
-    'hdr-peak-percentile',
-    'hdr-contrast-recovery',
     // gpu-api and gpu-context deliberately stay OUT of this list: they belong
     // to the unsafe-advanced tier, and listing them here would bypass that
     // gate on every platform - a wrong gpu-context blacks out all playback.
-    'target-inverse-tone-mapping',
+    'inverse-tone-mapping',
     // media_kit initializes every native platform with dither=no, which bands
     // dark gradients on desktop. Let a conf turn it back on.
     'dither',
@@ -2489,6 +2900,8 @@ class MediaKitPlayerBackend extends PlayerBackend
   @override
   Future<void> resume() async {
     await _player.play();
+    // A source opened paused only meets its passthrough output now.
+    unawaited(_applyLinuxPassthroughFallbackIfNeeded(_playbackGeneration));
   }
 
   @override
@@ -2686,7 +3099,18 @@ class MediaKitPlayerBackend extends PlayerBackend
   }
 
   @override
-  Future<void> setAudioTrack(int mpvTrackId) async {
+  Future<void> setAudioTrack(int mpvTrackId) {
+    final generation = _playbackGeneration;
+    // A change still queued when another source opens was meant for the old
+    // one, and its ordinal would pick a track in the new one.
+    final change = _queueAudioTrackChange(() async {
+      if (_ownsPlayback(generation)) await _setAudioTrack(mpvTrackId);
+    });
+    unawaited(_applyLinuxPassthroughFallbackIfNeeded(generation));
+    return change;
+  }
+
+  Future<void> _setAudioTrack(int mpvTrackId) async {
     if (mpvTrackId < 1) return;
     try {
       final native = _player.platform as NativePlayer;
@@ -3154,13 +3578,60 @@ class MediaKitPlayerBackend extends PlayerBackend
 
   @override
   Future<void> setVolume(double volume) async {
-    await _player.setVolume(volume.clamp(0, 100));
+    await _player.setVolume(volume.clamp(0, maxVolume));
+  }
+
+  /// The delay dialed in for this playback, without the saved default.
+  double _audioDelaySeconds = 0.0;
+
+  /// Whether mpv is sending the current track out as a bitstream, which
+  /// picks the passthrough saved delay over the decoded one.
+  bool _audioIsBitstream = false;
+
+  /// mpv shifts a bitstream through audio-delay just like decoded audio, so
+  /// the same property carries both saved delays.
+  @override
+  double get audioDelayBaseSeconds =>
+      _prefs.get(
+        _audioIsBitstream
+            ? UserPreferences.audioDelayPassthrough
+            : UserPreferences.audioDelayDecoded,
+      ) /
+      1000.0;
+
+  Future<void> _installAudioFormatObserver() async {
+    final native = _player.platform;
+    if (native is! NativePlayer) return;
+    try {
+      final dynamic dyn = native;
+      await dyn.observeProperty('audio-params/format', (String value) async {
+        // mpv reports a bitstream output as an spdif-* format.
+        final bitstream = value.startsWith('spdif');
+        if (bitstream == _audioIsBitstream) return;
+        _audioIsBitstream = bitstream;
+        await _applyAudioDelay();
+      });
+    } catch (_) {
+      // Without the observer the decoded saved delay is used throughout.
+    }
+  }
+
+  /// The saved default last written to mpv, to spot a change in settings.
+  double _appliedAudioDelayBaseSeconds = 0.0;
+
+  Future<void> _applyAudioDelay() async {
+    final native = _player.platform;
+    if (native is! NativePlayer) return;
+    final base = audioDelayBaseSeconds;
+    _appliedAudioDelayBaseSeconds = base;
+    final total = _audioDelaySeconds + base;
+    await _nativeSetProperty(native, 'audio-delay', total.toStringAsFixed(3));
   }
 
   @override
   Future<void> setAudioDelay(double seconds) async {
-    final native = _player.platform as NativePlayer;
-    await _nativeSetProperty(native, 'audio-delay', seconds.toStringAsFixed(3));
+    _audioDelaySeconds = seconds;
+    await _applyAudioDelay();
   }
 
   @override
@@ -3576,6 +4047,11 @@ class MediaKitPlayerBackend extends PlayerBackend
   double? _lastFontSize;
   int? _lastFontWeight;
   double? _lastVerticalOffset;
+  double? _lastStrokeScale;
+  int? _lastShadowColor;
+  double? _lastShadowOffset;
+  double? _lastShadowBlur;
+  String? _lastFontFamily;
   bool _assScaleWritten = false;
 
   @override
@@ -3586,6 +4062,11 @@ class MediaKitPlayerBackend extends PlayerBackend
     double? fontSize,
     int? fontWeight,
     double? verticalOffset,
+    double? strokeScale,
+    int? shadowColor,
+    double? shadowOffset,
+    double? shadowBlur,
+    String? fontFamily,
   }) async {
     if (textColor != null) _lastTextColor = textColor;
     if (backgroundColor != null) _lastBackgroundColor = backgroundColor;
@@ -3593,6 +4074,11 @@ class MediaKitPlayerBackend extends PlayerBackend
     if (fontSize != null) _lastFontSize = fontSize;
     if (fontWeight != null) _lastFontWeight = fontWeight;
     if (verticalOffset != null) _lastVerticalOffset = verticalOffset;
+    if (strokeScale != null) _lastStrokeScale = strokeScale;
+    if (shadowColor != null) _lastShadowColor = shadowColor;
+    if (shadowOffset != null) _lastShadowOffset = shadowOffset;
+    if (shadowBlur != null) _lastShadowBlur = shadowBlur;
+    if (fontFamily != null) _lastFontFamily = fontFamily;
 
     try {
       await _writeSubtitleStyle(_player.platform as NativePlayer);
@@ -3608,8 +4094,15 @@ class MediaKitPlayerBackend extends PlayerBackend
     }
     final backgroundColor = _lastBackgroundColor;
     if (backgroundColor != null) {
+      // The shadow is sized on the same 720 line canvas as the text.
+      final textSize = mpvSubtitleFontSize(
+        _lastFontSize ?? UserPreferences.subtitlesTextSize.defaultValue,
+      );
       for (final entry in subtitleBackgroundMpvProperties(
         backgroundColor,
+        shadowColor: _lastShadowColor ?? 0,
+        shadowOffset: (_lastShadowOffset ?? 0) * textSize,
+        shadowBlur: (_lastShadowBlur ?? 0) * textSize,
       ).entries) {
         await _nativeSetProperty(native, entry.key, entry.value);
       }
@@ -3621,7 +4114,11 @@ class MediaKitPlayerBackend extends PlayerBackend
         'sub-border-color',
         _argbToMpvColor(strokeColor),
       );
-      await _nativeSetProperty(native, 'sub-border-size', '2');
+      await _nativeSetProperty(
+        native,
+        'sub-border-size',
+        (2 * (_lastStrokeScale ?? 1)).round().toString(),
+      );
     }
     final fontWeight = _lastFontWeight;
     if (fontWeight != null) {
@@ -3638,6 +4135,8 @@ class MediaKitPlayerBackend extends PlayerBackend
       final marginY = (verticalOffset * 720).round();
       await _nativeSetProperty(native, 'sub-margin-y', marginY.toString());
     }
+    final fontFamily = _lastFontFamily;
+    if (fontFamily != null) await _writeSubtitleFont(native, fontFamily);
     // Last, because it decides whether the colors above reach an ASS subtitle
     // at all, and it writes the size.
     await _applyAssOverrideMode();
@@ -3748,15 +4247,62 @@ class MediaKitPlayerBackend extends PlayerBackend
 
   /// mpv uses sub-back-color for a shadow until a background box is selected.
   /// Reset both style and padding when the background becomes transparent.
-  static Map<String, String> subtitleBackgroundMpvProperties(int color) {
+  /// The box takes the place of a shadow, and libass blurs the outline along
+  /// with the shadow since it has no blur for the shadow alone.
+  static Map<String, String> subtitleBackgroundMpvProperties(
+    int color, {
+    int shadowColor = 0,
+    double shadowOffset = 0,
+    double shadowBlur = 0,
+  }) {
     final hasBackground = ((color >> 24) & 0xff) != 0;
+    final hasShadow = !hasBackground && shadowColor != 0;
     return {
       'sub-back-color': _argbToMpvColor(color),
+      // Before 0.39 mpv draws a box for any sub-back-color with alpha. From
+      // 0.39 this is an alias of sub-back-color, so it has to come after it.
+      if (hasShadow) 'sub-shadow-color': _argbToMpvColor(shadowColor),
       'sub-border-style': hasBackground
           ? 'background-box'
           : 'outline-and-shadow',
-      'sub-shadow-offset': hasBackground ? '4' : '0',
+      'sub-shadow-offset': hasBackground
+          ? '4'
+          : hasShadow
+          ? shadowOffset.toStringAsFixed(1)
+          : '0',
+      'sub-blur': hasShadow ? shadowBlur.toStringAsFixed(1) : '0',
     };
+  }
+
+  /// Points libass at the picked font. mpv only reads the fonts folder as a
+  /// track loads, so this also runs before each stream opens. A font that
+  /// can't be placed leaves the player's own.
+  Future<void> _writeSubtitleFont(NativePlayer native, String family) async {
+    var font = _useLibass ? _libassFontFamily : 'sans-serif';
+    try {
+      final files = await SubtitleFonts.instance.files(family);
+      if (files != null) {
+        // Android and iOS already give libass a folder of bundled fonts, so
+        // the picked one joins them there.
+        final folder = _useLibass
+            ? (await _tryNativeGetProperty(native, 'sub-fonts-dir'))?.trim()
+            : null;
+        if (folder == null || folder.isEmpty) {
+          await _nativeSetProperty(
+            native,
+            'sub-fonts-dir',
+            File(files.regular).parent.path,
+          );
+        } else {
+          for (final path in [files.regular, files.bold]) {
+            final target = File('$folder/${path.split('/').last}');
+            if (!await target.exists()) await File(path).copy(target.path);
+          }
+        }
+        font = family;
+      }
+    } catch (_) {}
+    await _nativeSetProperty(native, 'sub-font', font);
   }
 
   Stream<T> _mergeWithStale<T>(
@@ -3809,6 +4355,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     _videoParamsSub?.cancel();
     _secondaryPositionSub?.cancel();
     _secondaryMetricsTimer?.cancel();
+    _textureSizeTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _tracksChangedController.close();
     _playingGateChangedController.close();

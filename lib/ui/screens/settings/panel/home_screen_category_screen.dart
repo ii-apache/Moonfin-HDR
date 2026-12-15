@@ -170,68 +170,58 @@ class _HomeScreenCategoryScreenState extends State<_HomeScreenCategoryScreen> {
     }
   }
 
-  String _rowsStyleLabel(AppLocalizations l10n, HomeRowsStyle style) =>
-      switch (style) {
-        HomeRowsStyle.v1 => l10n.homeRowsStyleClassic,
-        HomeRowsStyle.v2 => l10n.homeRowsStyleModern,
-      };
-
   void _reloadHomeRows() {
     if (!GetIt.instance.isRegistered<HomeViewModel>()) return;
     GetIt.instance<HomeViewModel>().load(preserveExisting: true);
   }
 
-  void _syncMdblistWatchingNowSection(bool isEnabled) {
-    final configs = List<HomeSectionConfig>.from(_prefs.homeSectionsConfig);
-    final idx = configs.indexWhere(
-      (c) => c.type == HomeSectionType.mdblistWatchingNow,
-    );
-
-    if (isEnabled) {
-      if (idx >= 0) {
-        final existing = configs.removeAt(idx);
-        final lastEnabledIndex = configs.lastIndexWhere((c) => c.enabled);
-        final insertIndex = lastEnabledIndex >= 0 ? lastEnabledIndex + 1 : 0;
-        configs.insert(insertIndex, existing.copyWith(enabled: true));
-      } else {
-        final lastEnabledIndex = configs.lastIndexWhere((c) => c.enabled);
-        final insertIndex = lastEnabledIndex >= 0 ? lastEnabledIndex + 1 : 0;
-        configs.insert(
-          insertIndex,
-          const HomeSectionConfig(
-            type: HomeSectionType.mdblistWatchingNow,
-            enabled: true,
-            order: 0,
-          ),
-        );
-      }
-    } else {
-      if (idx >= 0) {
-        configs[idx] = configs[idx].copyWith(enabled: false);
-      }
-    }
-
-    for (var i = 0; i < configs.length; i++) {
-      configs[i] = configs[i].copyWith(order: i);
-    }
-    _prefs.setHomeSectionsConfig(configs);
-    _pushPersonalizationSync();
-    _reloadHomeRows();
-  }
-
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final rowsStyle = _prefs.get(UserPreferences.homeRowsStyle);
+    // The padding slider follows All rows' look.
+    final rowsSettings = _prefs.homeRowsSettings;
+    final allLook = HomeRowLook.forAll(rowsSettings);
+    final allModern = allLook.modernSpacing;
+    // A row with a type of its own can animate Modern cards on a Classic Home.
+    final anyModernCards =
+        allModern ||
+        rowsSettings.rows.values.any(
+          (row) => row.type != null && row.type != HomeRowKind.classic,
+        );
     final isMobileUi = PlatformDetection.useMobileUi;
     final isFullScreenRows =
         !isMobileUi &&
         _prefs.get(UserPreferences.fullScreenRows);
-    final isInfoOverlayOn =
-        !isMobileUi &&
-        rowsStyle == HomeRowsStyle.v1 &&
-        _prefs.get(UserPreferences.homeRowInfoOverlay);
+    // Row Padding is off only while every row on Home shows the band.
+    final homeSections = _prefs.activeHomeSectionConfigs;
+    final isInfoOverlayOn = homeSections.isEmpty
+        ? allLook.details == HomeRowDetails.topBand
+        : homeSections.every(
+            (section) =>
+                HomeRowLook.preset(
+                  rowsSettings.kindFor(section),
+                  details: rowsSettings.detailsFor(section),
+                ).details ==
+                HomeRowDetails.topBand,
+          );
     final isPaddingEnabled = !isFullScreenRows && !isInfoOverlayOn;
+    Widget paddingSlider({
+      required bool modern,
+      required String title,
+      required bool enabled,
+    }) => SliderPreferenceTile(
+      preference: modern
+          ? UserPreferences.modernHomeRowsPadding
+          : UserPreferences.classicHomeRowsPadding,
+      title: title,
+      description: l10n.homeRowsPaddingDescription,
+      icon: Icons.unfold_more,
+      min: modern ? 360 : 10,
+      max: modern ? 560 : 130,
+      divisions: modern ? 10 : 6,
+      enabled: enabled,
+      onChangeEnd: _pushPersonalizationSync,
+    );
     final syncService = GetIt.instance<PluginSyncService>();
     final pluginAvailable = syncService.pluginAvailable;
     final seerrAvailable = syncService.seerrAvailable;
@@ -252,8 +242,13 @@ class _HomeScreenCategoryScreenState extends State<_HomeScreenCategoryScreen> {
                 leading: const Icon(Icons.list),
                 title: Text(l10n.homeRows),
                 subtitle: Text(l10n.homeRowsSubtitle),
-                onTap: () =>
-                    context.pushSettingsScreen(const HomeSectionsScreen()),
+                // Row types are picked in there, and the padding slider and
+                // transition speed below depend on them.
+                onTap: () => context
+                    .pushSettingsScreen(const HomeSectionsScreen())
+                    .then((_) {
+                      if (mounted) setState(() {});
+                    }),
               ),
               _TvSettingsListTile(
                 leading: const Icon(Icons.tune),
@@ -275,33 +270,7 @@ class _HomeScreenCategoryScreenState extends State<_HomeScreenCategoryScreen> {
           _SectionHeader(l10n.settingsLooksSection),
           adaptiveListSection(
             children: [
-              EnumPreferenceTile<HomeRowsStyle>(
-                preference: UserPreferences.homeRowsStyle,
-                title: l10n.rowsType,
-                description: l10n.rowsTypeDescription,
-                icon: Icons.view_carousel,
-                labelOf: (style) => _rowsStyleLabel(l10n, style),
-                onChanged: () {
-                  _pushPersonalizationSync();
-                  _reloadHomeRows();
-                  if (!mounted) return;
-                  setState(() {});
-                },
-              ),
-              if (rowsStyle == HomeRowsStyle.v2)
-                SwitchPreferenceTile(
-                  preference: UserPreferences.modernCardsOnMyMediaRow,
-                  title: l10n.modernCardsOnMyMediaRow,
-                  subtitle: l10n.modernCardsOnMyMediaRowDescription,
-                  icon: Icons.photo_library_outlined,
-                  onChanged: () {
-                    _pushPersonalizationSync();
-                    _reloadHomeRows();
-                    if (!mounted) return;
-                    setState(() {});
-                  },
-                ),
-              if (rowsStyle == HomeRowsStyle.v2 && !isMobileUi) ...[
+              if (anyModernCards && !isMobileUi)
                 EnumPreferenceTile<ModernCardTransitionSpeed>(
                   preference: UserPreferences.modernCardTransitionSpeed,
                   title: l10n.modernCardsTransitionSpeed,
@@ -317,26 +286,19 @@ class _HomeScreenCategoryScreenState extends State<_HomeScreenCategoryScreen> {
                     ModernCardTransitionSpeed.off => l10n.animationSpeedOff,
                   },
                 ),
-                SwitchPreferenceTile(
-                  preference: UserPreferences.delayCardExpansionOnRapidScroll,
-                  title: l10n.delayCardExpansionOnRapidScroll,
-                  subtitle: l10n.delayCardExpansionOnRapidScrollSubtitle,
-                  icon: Icons.hourglass_empty_rounded,
-                ),
-              ],
-              SliderPreferenceTile(
-                preference: rowsStyle == HomeRowsStyle.v2
-                    ? UserPreferences.modernHomeRowsPadding
-                    : UserPreferences.classicHomeRowsPadding,
+              paddingSlider(
+                modern: allModern,
                 title: l10n.homeRowsPadding,
-                description: l10n.homeRowsPaddingDescription,
-                icon: Icons.unfold_more,
-                min: rowsStyle == HomeRowsStyle.v2 ? 360 : 10,
-                max: rowsStyle == HomeRowsStyle.v2 ? 560 : 130,
-                divisions: rowsStyle == HomeRowsStyle.v2 ? 10 : 6,
                 enabled: isPaddingEnabled,
-                onChangeEnd: _pushPersonalizationSync,
               ),
+              if (rowsSettings.mixesSpacing(homeSections))
+                paddingSlider(
+                  modern: !allModern,
+                  title: allModern
+                      ? l10n.homeRowsPaddingClassic
+                      : l10n.homeRowsPaddingModern,
+                  enabled: !isFullScreenRows,
+                ),
               if (!PlatformDetection.useMobileUi)
                 SwitchPreferenceTile(
                   preference: UserPreferences.fullScreenRows,
@@ -362,15 +324,6 @@ class _HomeScreenCategoryScreenState extends State<_HomeScreenCategoryScreen> {
                 },
                 onChanged: _pushPersonalizationSync,
               ),
-              if (rowsStyle == HomeRowsStyle.v1)
-                _TvSettingsListTile(
-                  leading: const Icon(Icons.image_outlined),
-                  title: Text(l10n.imageTypePerRow),
-                  subtitle: Text(l10n.configureImageTypeForEachRow),
-                  onTap: () => context.pushSettingsScreen(
-                    const HomeRowsImageTypeScreen(),
-                  ),
-                ),
               SwitchPreferenceTile(
                 preference: UserPreferences.seriesThumbnailsEnabled,
                 title: l10n.seriesThumbnails,
@@ -378,18 +331,6 @@ class _HomeScreenCategoryScreenState extends State<_HomeScreenCategoryScreen> {
                 icon: Icons.image_aspect_ratio,
                 onChanged: _pushPersonalizationSync,
               ),
-              if (rowsStyle == HomeRowsStyle.v1 && !isMobileUi)
-                SwitchPreferenceTile(
-                  preference: UserPreferences.homeRowInfoOverlay,
-                  title: l10n.homeRowInfoOverlay,
-                  subtitle: l10n.showTitleMetadataOnHomeRows,
-                  icon: Icons.info_outline,
-                  onChanged: () {
-                    _pushPersonalizationSync();
-                    if (!mounted) return;
-                    setState(() {});
-                  },
-                ),
               if (isMobileUi)
                 SwitchPreferenceTile(
                   preference: UserPreferences.homeBackdropEnabled,
@@ -484,25 +425,16 @@ class _HomeScreenCategoryScreenState extends State<_HomeScreenCategoryScreen> {
                 _TvSettingsListTile(
                   leading: const Icon(Icons.movie_outlined),
                   title: const Text('IMDb Lists'),
-                  subtitle: const Text(
-                    'Configure IMDb Top 250, Popular, and other charts.',
-                  ),
+                  subtitle: const Text('Sort the IMDb chart rows.'),
                   onTap: () =>
                       context.pushSettingsScreen(const _ImdbListsScreen()),
-                ),
-                SwitchPreferenceTile(
-                  preference: UserPreferences.mdblistWatchingNowEnabled,
-                  title: l10n.mdblistWatchingNow,
-                  subtitle: l10n.mdblistWatchingNowDescription,
-                  icon: Icons.public,
-                  onChangedValue: _syncMdblistWatchingNowSection,
                 ),
                 _TvSettingsListTile(
                   leading: const Icon(Icons.trending_up),
                   title: const Text('TMDB Lists'),
                   subtitle: Text(
                     tmdbAvailable
-                        ? 'Configure Popular, Top Rated, and Trending TMDB lists.'
+                        ? 'Sort the TMDB chart rows.'
                         : 'TMDB API key must be configured in Moonbase settings to use this feature.',
                   ),
                   onTap: tmdbAvailable

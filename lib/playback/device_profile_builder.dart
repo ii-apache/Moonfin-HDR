@@ -1,3 +1,5 @@
+import 'package:playback_core/playback_core.dart' show deinterlaceCodecProfiles;
+
 import 'audio_capability_profile.dart';
 import '../platform/web_runtime_config.dart';
 import '../preference/preference_constants.dart';
@@ -191,6 +193,7 @@ class DeviceProfileBuilder {
     bool supportsEmbeddedSubtitles = true,
     bool supportsExternalTextSubtitles = true,
     bool supportsExternalPgsSubtitles = false,
+    bool supportsTtmlSubtitles = true,
     bool supportsAvc = false,
     bool supportsAvcHigh10 = false,
     int avcMainLevel = 0,
@@ -521,6 +524,7 @@ class DeviceProfileBuilder {
       bridgesAudioToEac3: bridgesAudioToEac3,
       playerDecodesStereoTrueHd: playerDecodesStereoTrueHd,
       forceStereo: limitStereoDirectPlay,
+      directPlayAudioCodecs: effectiveAllowedAudioCodecs,
       maxResolution: maxResolution,
       supportsAvc: effectiveSupportsAvc,
       supportsAvcHigh10: effectiveSupportsAvcHigh10,
@@ -579,6 +583,7 @@ class DeviceProfileBuilder {
         supportsEmbeddedSubtitles: supportsEmbeddedSubtitles,
         supportsExternalTextSubtitles: supportsExternalTextSubtitles,
         supportsExternalPgsSubtitles: supportsExternalPgsSubtitles,
+        supportsTtmlSubtitles: supportsTtmlSubtitles,
       ),
     };
   }
@@ -1162,6 +1167,7 @@ class DeviceProfileBuilder {
     required bool bridgesAudioToEac3,
     required bool playerDecodesStereoTrueHd,
     required bool forceStereo,
+    required List<String> directPlayAudioCodecs,
     required MaxVideoResolution maxResolution,
     required bool supportsAvc,
     required bool supportsAvcHigh10,
@@ -1662,22 +1668,7 @@ class DeviceProfileBuilder {
     );
 
     if (isWebProfile) {
-      for (final codec in const <String>['h264', 'hevc', 'av1']) {
-        profiles.add(
-          _codecProfile(
-            type: 'Video',
-            codec: codec,
-            conditions: <Map<String, dynamic>>[
-              _condition(
-                condition: 'NotEquals',
-                property: 'IsInterlaced',
-                value: 'true',
-                isRequired: false,
-              ),
-            ],
-          ),
-        );
-      }
+      profiles.addAll(deinterlaceCodecProfiles());
 
       // The web player always plays a file's first audio track, so picking
       // any other one has the server remux the stream with it.
@@ -1796,11 +1787,15 @@ class DeviceProfileBuilder {
       );
     }
 
+    // Every codec a stereo-only player direct plays, so none of them reaches
+    // it with more than two channels.
     if (forceStereo) {
       profiles.add(
         _codecProfile(
           type: 'VideoAudio',
-          codec: 'aac',
+          codec: directPlayAudioCodecs.isEmpty
+              ? null
+              : directPlayAudioCodecs.join(','),
           conditions: <Map<String, dynamic>>[
             _condition(
               condition: 'LessThanEqual',
@@ -1976,13 +1971,16 @@ class DeviceProfileBuilder {
   /// the plain text formats, which is why ass and ssa still offer External.
   /// [supportsExternalPgsSubtitles] also offers PGS as External, for a player
   /// that reads a whole .sup file. The playback manager takes that offer back
-  /// whenever the picked track is an embedded PGS one.
+  /// whenever the picked track is an embedded PGS one. A player without a TTML
+  /// parser turns off [supportsTtmlSubtitles] so the server handles those
+  /// tracks instead of sending them as they are.
   static List<Map<String, dynamic>> _subtitleProfiles({
     required bool pgsDirectPlay,
     required bool assDirectPlay,
     bool supportsEmbeddedSubtitles = true,
     bool supportsExternalTextSubtitles = true,
     bool supportsExternalPgsSubtitles = false,
+    bool supportsTtmlSubtitles = true,
   }) {
     final profiles = <Map<String, dynamic>>[];
 
@@ -1998,7 +1996,7 @@ class DeviceProfileBuilder {
       add(format, 'Hls');
     }
 
-    for (final format in const <String>['srt', 'subrip', 'ttml']) {
+    for (final format in ['srt', 'subrip', if (supportsTtmlSubtitles) 'ttml']) {
       if (supportsEmbeddedSubtitles) {
         add(format, 'Embed');
       }

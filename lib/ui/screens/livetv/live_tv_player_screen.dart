@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get_it/get_it.dart';
@@ -11,6 +12,7 @@ import 'package:playback_core/playback_core.dart';
 import 'package:server_core/server_core.dart';
 import 'package:screen_brightness_platform_interface/screen_brightness_platform_interface.dart';
 import 'package:volume_controller/volume_controller.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../../../data/services/log_service.dart';
 import '../../../data/services/user_data_sync.dart';
@@ -31,6 +33,7 @@ import '../../../preference/preference_constants.dart';
 import '../../../preference/user_preferences.dart';
 import '../../../util/clock_format.dart';
 import '../../../util/focus/dpad_keys.dart';
+import '../../../util/fullscreen_helper.dart';
 import '../../../util/remote_subtitle_labels.dart';
 import '../../../util/subtitle_track_logic.dart';
 import '../../../util/platform_detection.dart';
@@ -68,7 +71,7 @@ class LiveTvPlayerScreen extends StatefulWidget {
 }
 
 class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
-    with WidgetsBindingObserver, ImmersiveSystemUi {
+    with WidgetsBindingObserver, ImmersiveSystemUi, WindowListener {
   late List<GuideChannel> _syncedChannels;
   final _manager = GetIt.instance<PlaybackManager>();
   // media_kit isn't registered on platforms that run a different backend, so
@@ -116,6 +119,8 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
   int _carouselPriorControlIndex = 0;
   DateTime? _suppressBackUntil;
   bool _forcedLandscape = true;
+  bool _isFullscreen = false;
+  bool? _wasFullscreenOnEntry;
 
   GuideProgram? _currentProgram;
   LiveTvRecordingState? _recordingState;
@@ -230,10 +235,11 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
   Timer? _seekCommitTimer;
   DateTime? _scrubHoldStart;
 
-  /// Whether the controls row carries the rewind buttons. The stream reports
-  /// its window a little after it starts, so this follows the position.
+  /// Whether the controls row carries the rewind buttons. It's checked on a
+  /// timer because the window keeps growing while paused, when no position
+  /// updates come in.
   bool _canRewind = false;
-  StreamSubscription<Duration>? _rewindWindowSub;
+  Timer? _rewindWindowTimer;
 
   // Index of the currently focused OSD control within _osdFocusOrder. Tracked
   // explicitly so arrow navigation never depends on FocusManager.primaryFocus
@@ -254,6 +260,10 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
     );
     _currentIndex = widget.startIndex;
     _applyPlayerDisplayMode();
+    if (PlatformDetection.useDesktopUi) {
+      unawaited(_syncFullscreen());
+      if (PlatformDetection.isDesktop) windowManager.addListener(this);
+    }
     _applySubtitleStyle();
     _prefs.addListener(_applySubtitleStyle);
     _backendSub = _manager.backendChangedStream.listen((backend) {
@@ -292,11 +302,9 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
     _tvSkipForwardFocus.addListener(_onControlFocusChanged);
     _tvJumpToLiveFocus.addListener(_onControlFocusChanged);
     _canRewind = _rewindWindow != null;
-    _rewindWindowSub = _state.positionStream.listen((_) {
+    _rewindWindowTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       final canRewind = _rewindWindow != null;
-      if (mounted && canRewind != _canRewind) {
-        setState(() => _canRewind = canRewind);
-      }
+      if (canRewind != _canRewind) setState(() => _canRewind = canRewind);
     });
     _playCurrentChannel();
     _scheduleHide();
@@ -328,7 +336,7 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
     _carouselPrewarm?.dispose();
     _hideTimer?.cancel();
     _seekCommitTimer?.cancel();
-    _rewindWindowSub?.cancel();
+    _rewindWindowTimer?.cancel();
     _programRefreshTimer?.cancel();
     _backendSub?.cancel();
     _liveFailureSub?.cancel();
@@ -397,6 +405,12 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
       _manager.stop(userInitiated: false);
     }
     unawaited(_releasePlayerDisplayMode());
+    if (PlatformDetection.isDesktop) windowManager.removeListener(this);
+    // Done here and not in _releasePlayerDisplayMode, since the guide calls
+    // that too and should stay fullscreen.
+    if (_wasFullscreenOnEntry == false) {
+      unawaited(FullscreenHelper.setFullscreen(false));
+    }
     super.dispose();
   }
 
@@ -536,7 +550,7 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
   void _initPlayerVolume() {
     _playerVolume = _prefs
         .get(UserPreferences.playerVolume)
-        .clamp(0.0, 100.0)
+        .clamp(0.0, maxPlayerVolume)
         .toDouble();
     unawaited(_manager.backend?.setVolume(_playerVolume));
     _manager.reportVolumeState(
@@ -552,7 +566,7 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
   }
 
   void _setPlayerVolume(double fraction) {
-    final level = (fraction * 100).clamp(0.0, 100.0).toDouble();
+    final level = (fraction * 100).clamp(0.0, maxPlayerVolume).toDouble();
     setState(() => _playerVolume = level);
     unawaited(_manager.backend?.setVolume(level));
     _manager.reportVolumeState(volume: level, isMuted: level <= 0);
@@ -1154,7 +1168,12 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
   bool get _canRecordCurrentProgram => canRecordAiring(_currentProgram);
 
   Future<void> _showRecordingDialog() async {
-    if (_recordingActionInProgress || _isSwitching || _isStopping) return;
+    if (_recordingActionInProgress ||
+        _isSwitching ||
+        _isStopping ||
+        !canManageLiveTv()) {
+      return;
+    }
     final l10n = AppLocalizations.of(context);
     _recordingActionInProgress = true;
     _hideTimer?.cancel();
@@ -1245,9 +1264,7 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    final hideDelay = PlatformDetection.useMobileUi
-        ? const Duration(seconds: 8)
-        : const Duration(seconds: 5);
+    final hideDelay = _prefs.resolveControlsHideDelay();
     _hideTimer = Timer(hideDelay, () {
       if (!mounted) return;
       if (_isOverlayInteractionActive) {
@@ -1311,14 +1328,16 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
     _suppressBackUntil = DateTime.now().add(duration);
   }
 
-  void _showInfo() {
+  /// [focusButtons] false keeps focus off the buttons, so Left and Right go on
+  /// scrubbing.
+  void _showInfo({bool focusButtons = true}) {
     if (_isCarouselOpen) return;
     final wasHidden = !_infoVisible;
     setState(() => _infoVisible = true);
     if (wasHidden && !_recordingActionInProgress) {
       unawaited(_refreshRecordingStatus());
     }
-    if (PlatformDetection.isTV) {
+    if (PlatformDetection.isTV && focusButtons) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_infoVisible || _isOverlayInteractionActive) return;
         _tvPlayPauseFocus.requestFocus();
@@ -1468,6 +1487,9 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
 
   bool get _osdControlHasFocus => _osdFocusOrder.any((node) => node.hasFocus);
 
+  /// A Left or Right that wasn't allowed to seek stays blocked while held.
+  LogicalKeyboardKey? _clickpadBlockedKey;
+
   bool get _arrowsScrub =>
       _rewindWindow != null && (!_infoVisible || !_osdControlHasFocus);
 
@@ -1537,6 +1559,27 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
     _applyPlayerDisplayMode();
   }
 
+  Future<void> _toggleFullscreen() async {
+    await FullscreenHelper.toggle();
+    await _syncFullscreen();
+  }
+
+  Future<void> _syncFullscreen() async {
+    try {
+      final full = await FullscreenHelper.isFullscreen();
+      _wasFullscreenOnEntry ??= full;
+      if (mounted) setState(() => _isFullscreen = full);
+    } catch (_) {}
+  }
+
+  // F11, Alt+Enter, a remote's fullscreen command and the title bar change
+  // fullscreen without the button.
+  @override
+  void onWindowEnterFullScreen() => unawaited(_syncFullscreen());
+
+  @override
+  void onWindowLeaveFullScreen() => unawaited(_syncFullscreen());
+
   void _applyPlayerDisplayMode() {
     setImmersive(true);
     if (_forcedLandscape && !PlatformDetection.isTV) {
@@ -1552,7 +1595,9 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
 
   Future<void> _releasePlayerDisplayMode() async {
     setImmersive(false);
-    await SystemChrome.setPreferredOrientations([]);
+    // Safari has no screen.orientation.unlock(), so this never finishes on web.
+    final unlock = SystemChrome.setPreferredOrientations([]);
+    if (!kIsWeb) await unlock;
   }
 
   void _showPlaybackInfo() {
@@ -1865,6 +1910,11 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
         fontSize: style.fontSize,
         fontWeight: style.fontWeight,
         verticalOffset: style.verticalOffset,
+        strokeScale: style.strokeScale,
+        shadowColor: style.shadowColor,
+        shadowOffset: style.shadowOffset,
+        shadowBlur: style.shadowBlur,
+        fontFamily: style.fontFamily,
       ),
     );
   }
@@ -1929,6 +1979,12 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
         if (_isCarouselOpen) _dismissChannelCarousel();
         unawaited(_openRecordings());
       }
+      return KeyEventResult.handled;
+    }
+
+    // Stop leaves the player even with the guide or channel list open.
+    if (event.logicalKey == LogicalKeyboardKey.mediaStop) {
+      if (event is KeyDownEvent) unawaited(_exitPlayback());
       return KeyEventResult.handled;
     }
 
@@ -2041,6 +2097,23 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
       // Until the viewer moves down into the buttons, left and right scrub.
       case LogicalKeyboardKey.arrowLeft when _arrowsScrub:
       case LogicalKeyboardKey.arrowRight when _arrowsScrub:
+        if (event is KeyRepeatEvent &&
+            event.logicalKey == _clickpadBlockedKey) {
+          return KeyEventResult.handled;
+        }
+        final allowed = _prefs
+            .get(UserPreferences.appleTvClickpadSeekMode)
+            .allowsSeek(
+              controlsVisible: _infoVisible,
+              playing: !_state.isPaused,
+            );
+        _clickpadBlockedKey = allowed ? null : event.logicalKey;
+        if (!allowed) {
+          _seekCommitTimer?.cancel();
+          if (_seekTarget != null) setState(() => _seekTarget = null);
+          _showInfo(focusButtons: false);
+          return KeyEventResult.handled;
+        }
         _scrubWithKey(
           event,
           forward: event.logicalKey == LogicalKeyboardKey.arrowRight,
@@ -2242,6 +2315,7 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
 
     return Video(
       controller: controller,
+      wakelock: false,
       controls: NoVideoControls,
       fit: BoxFit.contain,
       fill: Colors.black,
@@ -2740,6 +2814,7 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
                         ),
                         child: Slider(
                           value: _playerVolume / 100,
+                          max: maxPlayerVolume / 100,
                           activeColor: AppColorScheme.accent,
                           inactiveColor: Colors.white24,
                           onChangeStart: (_) => _hideTimer?.cancel(),
@@ -2754,6 +2829,18 @@ class _LiveTvPlayerScreenState extends State<LiveTvPlayerScreen>
             )
           else
             const Spacer(),
+          if (PlatformDetection.useDesktopUi) ...[
+            const SizedBox(width: AppSpacing.spaceSm),
+            _buildOverlayControlButton(
+              icon: _isFullscreen
+                  ? Icons.fullscreen_exit_rounded
+                  : Icons.fullscreen_rounded,
+              tooltip: _isFullscreen
+                  ? l10n.playerTooltipExitFullscreen
+                  : l10n.playerTooltipEnterFullscreen,
+              onPressed: () => unawaited(_toggleFullscreen()),
+            ),
+          ],
         ],
       ),
     );

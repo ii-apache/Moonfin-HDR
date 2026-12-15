@@ -1,12 +1,13 @@
 import 'package:flutter/material.dart';
-import 'package:get_it/get_it.dart';
 import 'package:moonfin_design/moonfin_design.dart';
 
 import '../../data/models/aggregated_item.dart';
+import '../../data/models/media_bar_slide_item.dart';
 import '../../data/services/rating_icon_provider.dart';
-import '../../preference/preference_constants.dart';
 import '../../preference/user_preferences.dart';
+import '../../util/personal_rating_intervals.dart';
 import '../../util/tv_ui_scale.dart';
+import 'settings/settings_preview_scope.dart';
 
 final _textShadows = [
   Shadow(blurRadius: 4, color: AppColors.black.withValues(alpha: 0.54)),
@@ -113,6 +114,34 @@ class RatingsRow extends StatelessWidget {
     );
   }
 
+  /// A media bar slide's ratings by the media bar's settings, or null when
+  /// there's nothing to draw. Scores outside their scale drop, as in
+  /// [forDetailScreen].
+  static RatingsRow? forMediaBar({
+    required MediaBarSlideItem item,
+    required Map<String, double> ratings,
+    required UserPreferences prefs,
+    bool? showLabels,
+    bool? showBadges,
+  }) {
+    final community = _inScale(item.communityRating, 10);
+    final critic = _inScale(item.criticRating?.toDouble(), 100);
+    if (ratings.isEmpty && community == null && critic == null) return null;
+    return RatingsRow(
+      ratings: ratings,
+      communityRating: community,
+      criticRating: critic?.round(),
+      enableAdditionalRatings: prefs.get(
+        UserPreferences.mediaBarEnableAdditionalRatings,
+      ),
+      enabledRatings: prefs.get(UserPreferences.mediaBarEnabledRatings),
+      showLabels:
+          showLabels ?? prefs.get(UserPreferences.mediaBarShowRatingLabels),
+      showBadges:
+          showBadges ?? prefs.get(UserPreferences.mediaBarShowRatingBadges),
+    );
+  }
+
   static double? _inScale(double? rating, double max) {
     if (rating == null || !rating.isFinite || rating <= 0 || rating > max) {
       return null;
@@ -121,18 +150,14 @@ class RatingsRow extends StatelessWidget {
   }
 
   /// The viewer picked how ratings read on the detail screen, so the row
-  /// speaks the same dialect: five-star users see their score out of five.
-  static String _formatPersonal(double value) {
-    var style = PersonalRatingStyle.numeric;
-    if (GetIt.instance.isRegistered<UserPreferences>()) {
-      style = GetIt.instance<UserPreferences>().get(
-        UserPreferences.personalRatingStyle,
-      );
-    }
-    if (style == PersonalRatingStyle.stars) {
-      return '${(value / 2).toStringAsFixed(1)}/5';
-    }
-    return value.toStringAsFixed(1);
+  /// speaks the same dialect and precision.
+  static String _formatPersonal(BuildContext context, double value) {
+    final style = previewValue(context, UserPreferences.personalRatingStyle);
+    final intervals = previewValue(
+      context,
+      UserPreferences.personalRatingIntervals,
+    );
+    return formatPersonalRatingBadge(value, style, intervals);
   }
 
   @override
@@ -204,7 +229,7 @@ class RatingsRow extends StatelessWidget {
           source: item.key,
           value: item.value,
           valueText: item.key == 'personal'
-              ? _formatPersonal(item.value)
+              ? _formatPersonal(context, item.value)
               : null,
           showLabel: showLabels,
           showBadge: showBadges,
@@ -281,7 +306,10 @@ Widget _columns(Iterable<MapEntry<String, double>> ratings, double scale) =>
                           const SizedBox(height: 3),
                           Text(
                             entry.key == 'personal'
-                                ? RatingsRow._formatPersonal(entry.value)
+                                ? RatingsRow._formatPersonal(
+                                    context,
+                                    entry.value,
+                                  )
                                 : RatingIconProvider.formatRating(
                                     entry.key,
                                     entry.value,
@@ -507,6 +535,8 @@ class _RatingIcon extends StatelessWidget {
     return Image.asset(
       assetPath,
       height: height,
+      width: height * RatingIconProvider.aspectRatio(assetPath),
+      fit: BoxFit.contain,
       filterQuality: FilterQuality.medium,
     );
   }

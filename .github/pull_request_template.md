@@ -4,7 +4,7 @@
 Provide a brief description of what this PR changes and why.
 
 ## Related Issues
-Link related issues or tickets separated by commas.
+Link related issues if there are any. You don't need to open one just for this PR.
 
 - Closes #
 - Fixes #
@@ -38,13 +38,22 @@ List the key changes included in this PR.
 - [ ] Linux
 - [ ] All / Shared code
 
+## Server
+- [ ] Jellyfin
+- [ ] Emby
+- [ ] Plex
+- [ ] Silo
+- [ ] Not server-specific
+
 ## Testing
-Describe how this change was tested.
+Describe how this change was tested. Every pull request has to be tested before it's submitted, see CONTRIBUTING.md.
+
+Tested on (device and OS version):
 
 - [ ] Tested on emulator / simulator
 - [ ] Tested on physical device
 - [ ] Manual testing completed
-- [ ] Not tested (explain why):
+- [ ] Not tested (pull requests marked this way are closed automatically)
 
 ### Test Steps
 1.
@@ -56,6 +65,8 @@ Include screenshots or recordings for UI changes.
 
 ## Checklist
 - [ ] Code builds successfully
+- [ ] `flutter analyze` is clean and `flutter test` passes
 - [ ] Code follows project style and conventions
 - [ ] No unnecessary commented-out code
-- [ ] No new warnings introduced
+- [ ] New strings only go in `lib/l10n/app_en.arb`, other locales are left to Weblate
+- [ ] If an AI assistant helped, the description says so

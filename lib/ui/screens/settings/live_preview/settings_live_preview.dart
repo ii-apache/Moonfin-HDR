@@ -10,10 +10,12 @@ import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:media_kit_video/media_kit_video.dart' show SubtitleViewState;
 import 'package:moonfin_design/moonfin_design.dart';
 
+import '../../../../data/models/aggregated_item.dart';
 import '../../../../data/models/aggregated_library.dart';
 import '../../../../data/models/media_bar_slide_item.dart';
 import '../../../../data/models/media_segment.dart';
 import '../../../../data/models/trickplay_preview_layout.dart';
+import '../../../../data/models/upcoming_episode_info.dart';
 import '../../../../data/repositories/poster_badge_repository.dart';
 import '../../../../data/services/plugin_sync_service.dart';
 import '../../../../data/services/voice_search_controller.dart';
@@ -38,10 +40,12 @@ import '../../../widgets/bounded_network_image.dart';
 import '../../../widgets/image_source.dart';
 import '../../../widgets/playback/chapter_marker_track.dart';
 import '../../../widgets/playback/loading_animation_widget.dart';
+import '../../../widgets/playback/next_up_overlay.dart';
 import '../../../widgets/playback/playback_time_row.dart';
 import '../../../widgets/playback/player_loading_overlay.dart';
 import '../../../widgets/playback/player_logo.dart';
 import '../../../widgets/playback/seek_icons.dart';
+import '../../../widgets/playback/skip_segment_overlay.dart';
 import '../../../widgets/playback/trickplay.dart';
 import '../../../widgets/player_volume_control.dart';
 import '../../../widgets/seasonal/seasonal_effects.dart';
@@ -58,8 +62,10 @@ import '../../browse/reading_room_book_screen.dart';
 import '../../calendar/calendar_agenda_view.dart';
 import '../../calendar/calendar_controller.dart';
 import '../../calendar/calendar_countdown_view.dart';
+import '../../calendar/calendar_month_screen.dart';
 import '../../playback/osd_buttons.dart';
 import '../../setup/setup_wizard_previews.dart';
+import 'preview_row_options_home.dart';
 
 String settingsPreviewSceneName(
   AppLocalizations l10n,
@@ -118,6 +124,31 @@ Widget _onCanvas(BuildContext context, Widget screen) => MediaQuery(
   ),
   child: screen,
 );
+
+/// [scene] with its text at the UI scale a picker is trying. The app scales
+/// all text by the saved one, so the tried one takes its place here.
+Widget _atTriedUiScale(
+  BuildContext context,
+  SettingsPreviewController controller,
+  Widget scene,
+) {
+  final tried = controller.tryingValue(UserPreferences.desktopUiScale.key);
+  if (tried is! DesktopUiScale ||
+      !GetIt.instance.isRegistered<UserPreferences>()) {
+    return scene;
+  }
+  final saved = GetIt.instance<UserPreferences>()
+      .get(UserPreferences.desktopUiScale)
+      .scaleFactor;
+  return MediaQuery(
+    data: MediaQuery.of(context).copyWith(
+      textScaler: TextScaler.linear(
+        MediaQuery.textScalerOf(context).scale(1) * tried.scaleFactor / saved,
+      ),
+    ),
+    child: scene,
+  );
+}
 
 /// The video library in the style being looked at, or the music or book
 /// library while its style has focus. Without a video library it falls back to
@@ -186,10 +217,15 @@ Widget _libraryScene(String? focusedKey) => Builder(
   },
 );
 
-/// The player lays out landscape even on a phone, where playback rotates. A TV
-/// is landscape already, so it shares the other scenes' canvas.
+/// The player lays out landscape even with the phone interface, where
+/// playback rotates, so a phone or tablet gets its own screen on its side. A
+/// TV is landscape already, so it shares the other scenes' canvas.
 Size get _playerDesignSize {
   if (PlatformDetection.useLeanbackUi) return setupPreviewSize();
+  if (PlatformDetection.isMobile) {
+    final screen = setupPreviewSize();
+    return Size(screen.longestSide, screen.shortestSide);
+  }
   if (PlatformDetection.useMobileUi) return const Size(844, 390);
   return const Size(1280, 800);
 }
@@ -271,7 +307,11 @@ class _SettingsLivePreviewState extends State<SettingsLivePreview> {
                     key: ValueKey(scene),
                     child: ExcludeFocus(
                       child: IgnorePointer(
-                        child: _sceneWidget(controller, scene),
+                        child: _atTriedUiScale(
+                          context,
+                          controller,
+                          _sceneWidget(controller, scene),
+                        ),
                       ),
                     ),
                   ),
@@ -314,7 +354,8 @@ class _SettingsLivePreviewState extends State<SettingsLivePreview> {
         'mediaBarShowRatingLabels' ||
         'mediaBarShowRatingBadges' ||
         'mediaBarNewReleaseBanner' ||
-        'mediaBarNewReleaseDays' => Builder(
+        'mediaBarNewReleaseDays' ||
+        'mediaBarRowPeek' => Builder(
           builder: (context) => mediaBarPreview(
             previewValue(context, UserPreferences.mediaBarMode),
           ),
@@ -326,9 +367,10 @@ class _SettingsLivePreviewState extends State<SettingsLivePreview> {
         'homeRowsShowRatingLabels' ||
         'homeRowsShowRatingBadges' => Builder(
           builder: (context) => homeRowsPreview(
-            modern:
-                previewValue(context, UserPreferences.homeRowsStyle) ==
-                HomeRowsStyle.v2,
+            modern: previewValue(
+              context,
+              UserPreferences.homeRowsStyle,
+            ).usesModernCards,
           ),
         ),
         'pref_bottom_navbar_style' => Builder(
@@ -338,6 +380,15 @@ class _SettingsLivePreviewState extends State<SettingsLivePreview> {
         ),
         'seasonal_surprise' || 'seasonal_density' =>
           const SettingsSeasonalPreview(),
+        // Drawn on its own rather than over the media bar's items, so the
+        // rows still show when the bar has nothing to give.
+        final key? when RowOptionsGroup.forKey(key) != null =>
+          PreviewRowOptionsHome(
+            group: RowOptionsGroup.forKey(key)!,
+            focusedKey: key,
+          ),
+        final key? when drawsHomeRows(key) =>
+          PreviewRowOptionsHome(focusedKey: key),
         final key? when key.startsWith('pref_screensaver_') => Builder(
           builder: (context) =>
               previewValue(context, UserPreferences.screensaverEnabled)
@@ -347,16 +398,15 @@ class _SettingsLivePreviewState extends State<SettingsLivePreview> {
                 )
               : settingsHomePreview(),
         ),
+        'focus_color' => settingsHomePreview(focusCard: true),
         _ => settingsHomePreview(),
       },
-      SettingsPreviewScene.details => Builder(
-        builder: (context) => detailStylePreview(
-          previewValue(context, UserPreferences.detailScreenStyle),
-        ),
-      ),
+      SettingsPreviewScene.details => Builder(builder: detailPagePreview),
       SettingsPreviewScene.player => SettingsPlayerPreview(focusedKey: key),
       SettingsPreviewScene.search => const SettingsSearchPreview(),
-      SettingsPreviewScene.calendar => const SettingsCalendarPreview(),
+      SettingsPreviewScene.calendar => SettingsCalendarPreview(
+        focusedKey: key,
+      ),
       SettingsPreviewScene.library => _libraryScene(key),
     };
   }
@@ -469,7 +519,10 @@ class SettingsPreviewInspector extends StatelessWidget {
     final controller = SettingsPreviewScope.maybeOf(context);
     if (controller == null) return const SizedBox.shrink();
     return ListenableBuilder(
-      listenable: _previewListenable(controller),
+      listenable: Listenable.merge([
+        _previewListenable(controller),
+        controller.focusedListenable,
+      ]),
       builder: (context, _) => _build(context, controller),
     );
   }
@@ -486,6 +539,9 @@ class SettingsPreviewInspector extends StatelessWidget {
     final trying = key != null && controller.isTrying(key) && live != saved;
     final path = controller.focusedPath;
     final detail = path == null ? entry.description : path.join(' › ');
+    // A Row Options setting whose rows are all off can't change Home, so the
+    // line says what it needs rather than that it shows.
+    final blocked = rowOptionsBlockedReason(context, key);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -501,17 +557,22 @@ class SettingsPreviewInspector extends StatelessWidget {
                 height: 7,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: scene != null ? AppColorScheme.accent : muted,
+                  color: blocked != null
+                      ? Colors.amber
+                      : scene != null
+                      ? AppColorScheme.accent
+                      : muted,
                 ),
               ),
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  scene != null
-                      ? l10n.settingsPreviewShowsOn(
-                          settingsPreviewSceneName(l10n, scene),
-                        )
-                      : l10n.settingsPreviewNotShown,
+                  blocked ??
+                      (scene != null
+                          ? l10n.settingsPreviewShowsOn(
+                              settingsPreviewSceneName(l10n, scene),
+                            )
+                          : l10n.settingsPreviewNotShown),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -644,7 +705,16 @@ Widget _designCanvas(Size size, Widget child) => FittedBox(
   child: SizedBox.fromSize(size: size, child: child),
 );
 
-enum _PlayerMoment { loading, intro, middle, seeking, paused, end, watching }
+enum _PlayerMoment {
+  loading,
+  intro,
+  middle,
+  seeking,
+  paused,
+  outro,
+  end,
+  watching,
+}
 
 /// The label the player shows while a stream comes up.
 const _streamLoadingLabel = 'Loading Stream...';
@@ -661,16 +731,40 @@ bool _isSubtitleKey(String key) =>
 /// Where the sample episode's chapters start, for the seek bar's marks.
 const _sampleChapterStartsMs = [90000, 236000, 418000, 571000];
 
+const _sampleIntro = MediaSegment(
+  id: 'intro',
+  itemId: 'preview',
+  type: MediaSegmentType.intro,
+  start: Duration(seconds: 12),
+  end: Duration(seconds: 90),
+);
+
+const _sampleOutro = MediaSegment(
+  id: 'outro',
+  itemId: 'preview',
+  type: MediaSegmentType.outro,
+  start: Duration(minutes: 9, seconds: 24),
+  end: Duration(minutes: 9, seconds: 58),
+);
+
 /// The player over a sample episode: its controls up mid-episode for the zoom
 /// mode, the buttons and the time labels, playing with the controls hidden for
 /// the subtitle look, the paused description for its own setting, the intro
-/// prompt at the start and Next Up at the end. The loading animation settings
-/// get the player before the stream starts and the trickplay ones get it
-/// mid-seek.
+/// prompt at the start, the outro's over the credits and Next Up at the end.
+/// The loading animation settings get the player before the stream starts
+/// and the trickplay ones get it mid-seek.
 class SettingsPlayerPreview extends StatelessWidget {
   final String? focusedKey;
 
-  const SettingsPlayerPreview({super.key, this.focusedKey});
+  /// Plays the sample title as itself, with its own name and its own stills
+  /// for trickplay, where the settings screen shows a stand-in episode.
+  final bool asItem;
+
+  const SettingsPlayerPreview({
+    super.key,
+    this.focusedKey,
+    this.asItem = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -682,8 +776,12 @@ class SettingsPlayerPreview extends StatelessWidget {
     final next = items.length > 1 ? items[1] : item;
 
     final moment = switch (focusedKey) {
-      'media_segment_actions' => _PlayerMoment.intro,
-      'next_up_behavior' => _PlayerMoment.end,
+      'media_segment_actions' ||
+      'pref_media_segment_countdown' => _PlayerMoment.intro,
+      'replace_skip_outro_with_next_up' => _PlayerMoment.outro,
+      'next_up_behavior' ||
+      'next_up_timeout' ||
+      'pref_show_next_air_date' => _PlayerMoment.end,
       'showDescriptionOnPause' => _PlayerMoment.paused,
       'show_loading_animation_text' => _PlayerMoment.loading,
       final key? when key.startsWith('loading_animation_') =>
@@ -699,38 +797,88 @@ class SettingsPlayerPreview extends StatelessWidget {
     final trickplay = moment == _PlayerMoment.seeking
         ? previewValue(context, UserPreferences.trickPlayMode)
         : TrickplayMode.disabled;
+    // The player only pauses a scrub that has trickplay to show.
     final scrubPaused =
-        moment == _PlayerMoment.seeking &&
+        trickplay != TrickplayMode.disabled &&
         previewValue(context, UserPreferences.trickPlayPauseWhileScrubbing);
+    final actions = parseMediaSegmentActions(
+      previewValue(context, UserPreferences.mediaSegmentActions),
+    );
     final introAction =
-        parseMediaSegmentActions(
-          previewValue(context, UserPreferences.mediaSegmentActions),
-        )[MediaSegmentType.intro] ??
-        MediaSegmentAction.askToSkip;
+        actions[MediaSegmentType.intro] ?? MediaSegmentAction.askToSkip;
+    final outroAction =
+        actions[MediaSegmentType.outro] ?? MediaSegmentAction.askToSkip;
     final nextUp = previewValue(context, UserPreferences.nextUpBehavior);
+    final countdown = previewValue(
+      context,
+      UserPreferences.mediaSegmentCountdown,
+    );
+    final outroNextUp =
+        moment == _PlayerMoment.outro &&
+        nextUp != NextUpBehavior.disabled &&
+        previewValue(context, UserPreferences.replaceSkipOutroWithNextUp);
+    // The countdown shows on the intro's button whatever the intro does.
+    final skipSegment = switch (moment) {
+      _PlayerMoment.intro
+          when introAction == MediaSegmentAction.askToSkip ||
+              focusedKey == UserPreferences.mediaSegmentCountdown.key =>
+        _sampleIntro,
+      _PlayerMoment.outro
+          when !outroNextUp && outroAction == MediaSegmentAction.askToSkip =>
+        _sampleOutro,
+      _ => null,
+    };
+    final upNext =
+        outroNextUp ||
+        (moment == _PlayerMoment.end && nextUp != NextUpBehavior.disabled);
+    // The sample episode stands in for the newest one the library has, so
+    // the card says when the next one airs.
+    final airDate = focusedKey == UserPreferences.showNextAirDate.key;
+    final upNextCard = upNext && !airDate;
+    final minimal = nextUp == NextUpBehavior.minimal;
+    final timeout = previewValue(context, UserPreferences.nextUpTimeout);
+    final airDateCard =
+        upNext &&
+        airDate &&
+        previewValue(context, UserPreferences.showNextAirDate);
     final paused =
         moment == _PlayerMoment.paused &&
         previewValue(context, UserPreferences.showDescriptionOnPause);
+    // The player hides its controls when a card or the paused description
+    // comes up.
+    final controls =
+        moment != _PlayerMoment.watching &&
+        !upNextCard &&
+        !airDateCard &&
+        !paused;
     final subtitles =
         !paused &&
         previewValue(context, UserPreferences.subtitleMode) != SubtitleMode.none;
     final position = switch (moment) {
       _PlayerMoment.intro =>
-        introAction == MediaSegmentAction.skip
+        skipSegment == null && introAction == MediaSegmentAction.skip
             ? const Duration(minutes: 1, seconds: 30)
             : const Duration(seconds: 42),
       _PlayerMoment.seeking => _trickplaySeek,
+      _PlayerMoment.outro => const Duration(minutes: 9, seconds: 31),
       _PlayerMoment.end => const Duration(minutes: 9, seconds: 58),
       _ => const Duration(minutes: 4, seconds: 12),
     };
 
-    TextStyle text(double size, {FontWeight weight = FontWeight.w500}) =>
-        TextStyle(
-          fontSize: size * u,
-          fontWeight: weight,
-          color: Colors.white,
-          shadows: const [Shadow(blurRadius: 6, color: Colors.black)],
-        );
+    // The paused description scales by height and ignores text scaling as the
+    // player sizes it. Only a phone's wide screen sets it apart from the rest.
+    final pausedUnit = size.shortestSide / 540;
+
+    TextStyle text(
+      double size, {
+      FontWeight weight = FontWeight.w500,
+      double? unit,
+    }) => TextStyle(
+      fontSize: size * (unit ?? u),
+      fontWeight: weight,
+      color: Colors.white,
+      shadows: const [Shadow(blurRadius: 6, color: Colors.black)],
+    );
 
     return _designCanvas(
       size,
@@ -748,7 +896,12 @@ class SettingsPlayerPreview extends StatelessWidget {
             children: [
               ClipRect(
                 child: FittedBox(
-                  fit: zoomModeToBoxFit(zoom),
+                  // The subtitle settings fill the frame, since the wide
+                  // film's bars would put the line where a black outline or
+                  // shadow can't be seen.
+                  fit: moment == _PlayerMoment.watching
+                      ? BoxFit.cover
+                      : zoomModeToBoxFit(zoom),
                   child: SizedBox(
                     width: 2390,
                     height: 1000,
@@ -761,6 +914,7 @@ class SettingsPlayerPreview extends StatelessWidget {
               if (subtitles)
                 _PlayerSubtitles(
                   hdr: focusedKey?.startsWith('subtitles_hdr_') ?? false,
+                  controls: controls,
                 ),
               if (trickplay == TrickplayMode.full)
                 Positioned.fill(
@@ -774,6 +928,7 @@ class SettingsPlayerPreview extends StatelessWidget {
                         child: _sampleTrickplayFrame(
                           _trickplayFrameAt(context, _trickplaySeek),
                           large: true,
+                          still: asItem ? item?.backdropUrl : null,
                         ),
                       ),
                     ),
@@ -791,135 +946,107 @@ class SettingsPlayerPreview extends StatelessWidget {
                   ),
                 ),
                 Positioned(
-                  left: 48 * u,
-                  top: 110 * u,
-                  width: 460 * u,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        l10n.paused.toUpperCase(),
-                        style: text(13, weight: FontWeight.w700),
-                      ),
-                      SizedBox(height: 8 * u),
-                      Text(
-                        item?.title ?? '',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: text(32, weight: FontWeight.w700),
-                      ),
-                      SizedBox(height: 8 * u),
-                      Text(
-                        item?.overview ?? '',
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                        style: text(15).copyWith(height: 1.4),
-                      ),
-                    ],
+                  left: 48 * pausedUnit,
+                  top: 110 * pausedUnit,
+                  width: 460 * pausedUnit,
+                  child: MediaQuery.withNoTextScaling(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          l10n.paused.toUpperCase(),
+                          style: text(
+                            13,
+                            weight: FontWeight.w700,
+                            unit: pausedUnit,
+                          ),
+                        ),
+                        SizedBox(height: 8 * pausedUnit),
+                        Text(
+                          item?.title ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: text(
+                            32,
+                            weight: FontWeight.w700,
+                            unit: pausedUnit,
+                          ),
+                        ),
+                        SizedBox(height: 8 * pausedUnit),
+                        Text(
+                          item?.overview ?? '',
+                          maxLines: 8,
+                          overflow: TextOverflow.ellipsis,
+                          style: text(
+                            15,
+                            unit: pausedUnit,
+                          ).copyWith(height: 1.4),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
-              if (moment != _PlayerMoment.watching)
+              if (controls)
                 _PlayerControls(
                   item: item,
                   position: position,
                   playing: moment != _PlayerMoment.paused && !scrubPaused,
-                  seeking: moment == _PlayerMoment.seeking,
+                  // The middle stays up while Pause While Scrubbing has
+                  // focus, so its play button shows what a scrub does.
+                  seeking:
+                      moment == _PlayerMoment.seeking &&
+                      focusedKey !=
+                          UserPreferences.trickPlayPauseWhileScrubbing.key,
                   trickplay: trickplay,
+                  asItem: asItem,
                 ),
-              if (moment == _PlayerMoment.intro &&
-                  introAction == MediaSegmentAction.askToSkip)
-                // Where the player puts it before it has measured its
-                // controls.
-                Positioned(
-                  right: 24,
-                  bottom:
+              if (skipSegment != null)
+                SkipSegmentOverlay(
+                  segment: skipSegment,
+                  onSkip: () {},
+                  onDismiss: () {},
+                  initialPosition: position,
+                  // Where the player puts it before it has measured its
+                  // controls.
+                  bottomInset:
                       TrickplayPreviewLayout.verticalTravelBottomMargin +
                       AppSpacing.spaceXs,
-                  child: Container(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: 20 * u,
-                      vertical: 10 * u,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: AppRadius.circular(999),
-                    ),
-                    child: Text(
-                      l10n.skipSegment(MediaSegmentType.intro.displayName),
-                      style: TextStyle(
-                        fontSize: 15 * u,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.black,
-                      ),
-                    ),
-                  ),
+                  countdown: countdown,
                 ),
-              if (moment == _PlayerMoment.end &&
-                  nextUp == NextUpBehavior.extended)
-                Positioned(
-                  right: 32 * u,
-                  top: 28 * u,
-                  width: 270 * u,
-                  child: ClipRRect(
-                    borderRadius: AppRadius.circular(12),
-                    child: ColoredBox(
-                      color: Colors.black.withValues(alpha: 0.85),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          SizedBox(
-                            height: 140 * u,
-                            width: double.infinity,
-                            child: _art(next?.backdropUrl),
-                          ),
-                          Padding(
-                            padding: EdgeInsets.all(12 * u),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  l10n.upNext.toUpperCase(),
-                                  style: TextStyle(
-                                    fontSize: 11 * u,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppColorScheme.accent,
-                                  ),
-                                ),
-                                SizedBox(height: 4 * u),
-                                Text(
-                                  next?.title ?? '',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: text(16, weight: FontWeight.w600),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+              if (upNextCard)
+                NextUpOverlay(
+                  nextItem: AggregatedItem(
+                    id: 'preview-next',
+                    serverId: '',
+                    rawData: {
+                      'Name': next?.title ?? '',
+                      'Type': 'Episode',
+                      'ParentIndexNumber': 1,
+                      'IndexNumber': 6,
+                    },
                   ),
-                ),
-              if (moment == _PlayerMoment.end &&
-                  nextUp == NextUpBehavior.minimal)
-                Positioned(
-                  right: 32 * u,
-                  top: 28 * u,
-                  child: Container(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: 16 * u,
-                      vertical: 9 * u,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.8),
-                      borderRadius: AppRadius.circular(999),
-                    ),
-                    child: Text(
-                      '${l10n.upNext}: ${next?.title ?? ''}',
-                      style: text(14, weight: FontWeight.w600),
-                    ),
+                  isMinimal: minimal,
+                  imageUrl: minimal ? null : next?.backdropUrl,
+                  timeoutMs: timeout,
+                  onPlayNext: () {},
+                  onDismiss: () {},
+                  countdown: countdown,
+                  countsDown: false,
+                )
+              else if (airDateCard)
+                NextUpOverlay.airDate(
+                  airDate: UpcomingEpisodeInfo(
+                    seasonNumber: 1,
+                    episodeNumber: 6,
+                    airDate: DateTime.now().add(const Duration(days: 3)),
                   ),
+                  airDateTitle: next?.title ?? '',
+                  isMinimal: minimal,
+                  timeoutMs: timeout,
+                  onDismiss: () {},
+                  countdown: countdown,
+                  countsDown: false,
                 ),
             ],
           ),
@@ -942,11 +1069,13 @@ class SettingsPlayerPreview extends StatelessWidget {
 /// The subtitle line the way the player puts it on screen: the saved look, or
 /// the HDR one while an HDR setting has focus, at the size and height this
 /// device's renderer draws it, with the secondary line stacked above it while
-/// secondary subtitles are on.
+/// secondary subtitles are on. While the [controls] show, it moves up clear of
+/// the seek bar so they don't cover it.
 class _PlayerSubtitles extends StatelessWidget {
   final bool hdr;
+  final bool controls;
 
-  const _PlayerSubtitles({required this.hdr});
+  const _PlayerSubtitles({required this.hdr, required this.controls});
 
   @override
   Widget build(BuildContext context) {
@@ -1012,7 +1141,7 @@ class _PlayerSubtitles extends StatelessWidget {
         style: view.style.copyWith(
           fontSize: size,
           color: Color(color),
-          shadows: subtitleStrokeShadows(Color(style.strokeColor), size),
+          shadows: subtitleShadows(style, size),
         ),
       );
     }
@@ -1028,7 +1157,12 @@ class _PlayerSubtitles extends StatelessWidget {
     return Positioned(
       left: view.padding.left,
       right: view.padding.right,
-      bottom: bottom,
+      bottom: controls
+          ? math.max(
+              bottom,
+              _PlayerControls.seekBarTop(context) + AppSpacing.spaceSm,
+            )
+          : bottom,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1068,6 +1202,7 @@ class _PlayerControls extends StatelessWidget {
   final bool playing;
   final bool seeking;
   final TrickplayMode trickplay;
+  final bool asItem;
 
   const _PlayerControls({
     required this.item,
@@ -1075,20 +1210,67 @@ class _PlayerControls extends StatelessWidget {
     required this.playing,
     required this.seeking,
     required this.trickplay,
+    required this.asItem,
   });
+
+  static bool _docked(BuildContext context) =>
+      !PlatformDetection.isTV &&
+      previewValue(context, UserPreferences.playerTransportPosition) ==
+          PlayerTransportPosition.docked;
+
+  static double _scale(BuildContext context) => PlatformDetection.useMobileUi
+      ? 1.0
+      : previewValue(context, UserPreferences.desktopUiScale).scaleFactor;
+
+  /// How far up from the bottom of the screen [build] lays out the seek bar,
+  /// the time row above it included when that row shows.
+  static double seekBarTop(BuildContext context) {
+    double timeRow({bool bold = false}) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: '',
+          style: DefaultTextStyle.of(context).style.merge(
+            TextStyle(
+              fontSize: AppTypography.fontSizeXs,
+              fontWeight: bold ? FontWeight.w600 : null,
+            ),
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout();
+      final height = painter.height;
+      painter.dispose();
+      return height;
+    }
+
+    final landscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+    final above = [
+      UserPreferences.playbackTimeAboveLeft,
+      UserPreferences.playbackTimeAboveCenter,
+      UserPreferences.playbackTimeAboveRight,
+    ].any((slot) => previewValue(context, slot) != PlaybackTimeSlot.none);
+    return AppSpacing.spaceSm +
+        osdRowButtonSize(landscape: landscape).extent * _scale(context) +
+        // osdDockedTransport pads itself 8 above and below.
+        (PlatformDetection.isTV || _docked(context) ? 16 : 0) +
+        AppSpacing.spaceXs +
+        timeRow() +
+        // The slider is as tall as its thumb's overlay.
+        osdSeekBarTheme(
+          thumbFocused: true,
+        ).overlayShape!.getPreferredSize(true, false).height +
+        (above ? AppSpacing.spaceXs + timeRow(bold: true) : 0);
+  }
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final prefs = GetIt.instance<UserPreferences>();
     final tv = PlatformDetection.isTV;
-    final docked =
-        !tv &&
-        previewValue(context, UserPreferences.playerTransportPosition) ==
-            PlayerTransportPosition.docked;
-    final scale = PlatformDetection.useMobileUi
-        ? 1.0
-        : previewValue(context, UserPreferences.desktopUiScale).scaleFactor;
+    final docked = _docked(context);
+    final scale = _scale(context);
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
 
@@ -1236,7 +1418,11 @@ class _PlayerControls extends StatelessWidget {
       fontWeight: FontWeight.w600,
     );
     final series = item?.title;
-    final episode = 'S1:E3 - ${l10n.episodeNumber(3)}';
+    // A title played as itself is a movie unless it's a series, and the
+    // player names a movie by its title alone.
+    final episode = asItem && item != null && item!.itemType != 'Series'
+        ? null
+        : 'S1:E3 - ${l10n.episodeNumber(3)}';
     Widget titleLine(String text, TextStyle style) =>
         Text(text, style: style, maxLines: 1, overflow: TextOverflow.ellipsis);
     final title = Column(
@@ -1246,11 +1432,12 @@ class _PlayerControls extends StatelessWidget {
         if (item?.logoUrl case final logo?) ...[
           PlayerLogo(
             image: offlineAwareImageProvider(logo),
-            errorBuilder: (_, _, _) => titleLine(series ?? episode, titleStyle),
+            errorBuilder: (_, _, _) =>
+                titleLine(series ?? episode ?? '', titleStyle),
           ),
-          titleLine(episode, titleStyle),
+          if (episode != null) titleLine(episode, titleStyle),
         ] else ...[
-          if (series != null)
+          if (series != null && episode != null)
             titleLine(
               series,
               const TextStyle(
@@ -1258,7 +1445,7 @@ class _PlayerControls extends StatelessWidget {
                 fontSize: AppTypography.fontSizeSm,
               ),
             ),
-          titleLine(episode, titleStyle),
+          titleLine(episode ?? series ?? '', titleStyle),
         ],
       ],
     );
@@ -1331,6 +1518,7 @@ class _PlayerControls extends StatelessWidget {
                       ),
                       child: _TrickplaySeekThumbs(
                         mode: trickplay,
+                        still: asItem ? item?.backdropUrl : null,
                         trackWidth: constraints.maxWidth,
                         heightBudget:
                             MediaQuery.sizeOf(context).height -
@@ -1403,11 +1591,13 @@ int _trickplayStepMs(BuildContext context) =>
 /// player's own planner on a track [trackWidth] wide.
 class _TrickplaySeekThumbs extends StatelessWidget {
   final TrickplayMode mode;
+  final String? still;
   final double trackWidth;
   final double heightBudget;
 
   const _TrickplaySeekThumbs({
     required this.mode,
+    required this.still,
     required this.trackWidth,
     required this.heightBudget,
   });
@@ -1453,7 +1643,10 @@ class _TrickplaySeekThumbs extends StatelessWidget {
           final target = plan.slotsByIndex[slot]?.targetPosition;
           return target == null
               ? null
-              : _sampleTrickplayFrame(_trickplayFrameAt(context, target));
+              : _sampleTrickplayFrame(
+                  _trickplayFrameAt(context, target),
+                  still: still,
+                );
         },
       ),
     );
@@ -1486,8 +1679,18 @@ double _pseudoRandom(int seed) {
 }
 
 /// A stand-in trickplay frame: the logo jumping around a black frame every few
-/// shots, numbered so a strip reads as consecutive frames.
-Widget _sampleTrickplayFrame(int index, {bool large = false}) {
+/// shots, numbered so a strip reads as consecutive frames. With a [still] from
+/// the title, each frame shows a different part of it instead.
+Widget _sampleTrickplayFrame(int index, {bool large = false, String? still}) {
+  if (still != null) {
+    return ClipRect(
+      child: Transform.scale(
+        scale: 1.6,
+        alignment: Alignment(math.sin(index * 0.7), math.cos(index * 0.4) / 2),
+        child: _art(still),
+      ),
+    );
+  }
   final shot = index ~/ _trickplayShotLength;
   const wiggle = 0.08;
   final bounceX =
@@ -1747,9 +1950,11 @@ class _SettingsSeasonalPreviewState extends State<SettingsSeasonalPreview> {
 }
 
 /// The Calendar screen in the style being looked at, showing the user's own
-/// calendar.
+/// calendar, or the full month grid while Week Start has focus.
 class SettingsCalendarPreview extends StatefulWidget {
-  const SettingsCalendarPreview({super.key});
+  final String? focusedKey;
+
+  const SettingsCalendarPreview({super.key, this.focusedKey});
 
   @override
   State<SettingsCalendarPreview> createState() =>
@@ -1763,6 +1968,12 @@ class _SettingsCalendarPreviewState extends State<SettingsCalendarPreview> {
   void initState() {
     super.initState();
     unawaited(_controller.load());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _controller.scope = previewValue(context, UserPreferences.calendarScope);
   }
 
   @override
@@ -1780,15 +1991,19 @@ class _SettingsCalendarPreviewState extends State<SettingsCalendarPreview> {
         context: context,
         removeTop: true,
         removeBottom: true,
-        child: ListenableBuilder(
-          listenable: _controller,
-          builder: (context, _) => switch (style) {
-            CalendarStyle.agenda => CalendarAgendaView(controller: _controller),
-            CalendarStyle.countdown => CalendarCountdownView(
-              controller: _controller,
-            ),
-          },
-        ),
+        child: widget.focusedKey == UserPreferences.calendarWeekStart.key
+            ? const CalendarMonthScreen()
+            : ListenableBuilder(
+                listenable: _controller,
+                builder: (context, _) => switch (style) {
+                  CalendarStyle.agenda => CalendarAgendaView(
+                    controller: _controller,
+                  ),
+                  CalendarStyle.countdown => CalendarCountdownView(
+                    controller: _controller,
+                  ),
+                },
+              ),
       ),
     );
   }

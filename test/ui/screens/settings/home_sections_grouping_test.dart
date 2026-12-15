@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,12 +8,14 @@ import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:moonfin/data/services/plugin_sync_service.dart';
 import 'package:moonfin/l10n/app_localizations.dart';
+import 'package:moonfin/preference/home_rows.dart';
 import 'package:moonfin/preference/preference_constants.dart';
 import 'package:moonfin/preference/seerr_preferences.dart';
 import 'package:moonfin/preference/user_preferences.dart';
 import 'package:moonfin/ui/screens/settings/home_sections_screen.dart';
 import 'package:moonfin/ui/widgets/settings/settings_panel.dart';
 import 'package:moonfin/util/platform_detection.dart';
+import 'package:moonfin_design/moonfin_design.dart';
 import 'package:server_core/server_core.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -34,6 +38,11 @@ String _idOf(String collection) =>
 void main() {
   late UserPreferences prefs;
   late _MockSyncService sync;
+  // Whether the plugin can fill the calendar rows. The other external rows
+  // stay unavailable, the way they are with no plugin.
+  var calendarsAvailable = false;
+  // Whether the plugin can fill the outside chart rows.
+  var chartsAvailable = false;
 
   setUpAll(() => registerFallbackValue(HomeSectionType.none));
 
@@ -72,6 +81,26 @@ void main() {
     sync = _MockSyncService();
     when(() => sync.pluginAvailable).thenReturn(false);
     when(() => sync.seerrAvailable).thenReturn(false);
+    calendarsAvailable = false;
+    chartsAvailable = false;
+    when(
+      () => sync.externalRowAvailable(
+        any(),
+        serverBuildsSeasonal: any(named: 'serverBuildsSeasonal'),
+      ),
+    ).thenAnswer((call) {
+      final type = call.positionalArguments.first as HomeSectionType;
+      if (type == HomeSectionType.radarrCalendar ||
+          type == HomeSectionType.sonarrCalendar) {
+        return calendarsAvailable;
+      }
+      final chart = imdbChartSections.contains(type) ||
+          UserPreferences.isTmdbSectionType(type) ||
+          externalCharts.containsKey(type) ||
+          type == HomeSectionType.mdblistWatchingNow;
+      if (chart) return chartsAvailable;
+      return type == HomeSectionType.seasonal ? false : null;
+    });
     GetIt.instance.registerSingleton<PluginSyncService>(sync);
   });
 
@@ -103,6 +132,12 @@ void main() {
       .firstWhere((c) => c.stableId == _idOf(collection))
       .enabled;
 
+  /// The switch on [label]'s row, since a tap on the row opens its page.
+  Finder switchOf(String label) => find.descendant(
+    of: find.ancestor(of: find.text(label), matching: find.byType(ListTile)),
+    matching: find.byType(Switch),
+  );
+
   double top(WidgetTester tester, String text) =>
       tester.getTopLeft(find.text(text)).dy;
 
@@ -131,6 +166,24 @@ void main() {
   }
 
   const longPress = Duration(milliseconds: 600);
+
+  testWidgets('the rows\' type lines follow a change to All rows', (
+    tester,
+  ) async {
+    await prefs.setHomeRows(
+      const HomeRowsSettings(allType: HomeRowKind.modern, allDetails: true),
+    );
+    await pump(tester, InterfaceLayout.desktop);
+    expect(find.textContaining('Follow All rows (Modern)'), findsWidgets);
+
+    await prefs.setHomeRows(
+      const HomeRowsSettings(allType: HomeRowKind.classic, allDetails: true),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Follow All rows (Modern)'), findsNothing);
+    expect(find.textContaining('Follow All rows (Classic)'), findsWidgets);
+  });
 
   testWidgets('disabled rows wait in a closed group until it opens', (
     tester,
@@ -185,6 +238,28 @@ void main() {
     });
   }
 
+  testWidgets('outside lists are grouped by where they come from', (
+    tester,
+  ) async {
+    chartsAvailable = true;
+    await pump(tester, InterfaceLayout.phone);
+
+    final headers = ['IMDb', 'TMDB', 'Streaming Services', 'MDBList', 'JustWatch'];
+    for (final header in headers) {
+      expect(find.text(header), findsOneWidget, reason: header);
+    }
+    final tops = [for (final header in headers) top(tester, header)];
+    expect(tops, orderedEquals([...tops]..sort()));
+
+    await tester.tap(find.text('IMDb'));
+    await tester.tap(find.text('Streaming Services'));
+    await tester.pumpAndSettle();
+    // Under its source's header a row drops the prefix.
+    expect(find.text('Top 250 Movies'), findsOneWidget);
+    expect(find.text('IMDb Top 250 Movies'), findsNothing);
+    expect(find.text('Popular on Netflix'), findsOneWidget);
+  });
+
   testWidgets('rows switched off where they live stay out of the editor', (
     tester,
   ) async {
@@ -198,8 +273,7 @@ void main() {
     tester,
   ) async {
     await prefs.set(UserPreferences.displayStudiosRows, true);
-    await prefs.set(UserPreferences.enableRadarrCalendar, true);
-    await prefs.set(UserPreferences.enableSonarrCalendar, true);
+    calendarsAvailable = true;
     when(() => sync.seerrAvailable).thenReturn(true);
     final seerrPrefs = _MockSeerrPreferences();
     when(() => seerrPrefs.isSeerrHomeRowEnabled(any())).thenAnswer(
@@ -234,19 +308,38 @@ void main() {
     await tester.pumpAndSettle();
     final handles = find.byIcon(Icons.drag_handle).evaluate().length;
 
-    await tester.tap(find.text('Pixar'));
+    await tester.tap(switchOf('Pixar'));
     await tester.pumpAndSettle();
 
     expect(enabledInPrefs('Pixar'), isTrue);
     expect(top(tester, 'Pixar'), lessThan(top(tester, 'Disabled')));
     expect(find.byIcon(Icons.drag_handle), findsNWidgets(handles + 1));
 
-    await tester.tap(find.text('Pixar'));
+    await tester.tap(switchOf('Pixar'));
     await tester.pumpAndSettle();
 
     expect(enabledInPrefs('Pixar'), isFalse);
     expect(top(tester, 'Pixar'), greaterThan(top(tester, 'Disabled')));
     expect(find.byIcon(Icons.drag_handle), findsNWidgets(handles));
+  });
+
+  testWidgets('the rows open before the empty checks answer', (tester) async {
+    final items = GetIt.instance<MediaServerClient>().itemsApi;
+    when(
+      () => items.getItems(
+        parentId: any(named: 'parentId'),
+        limit: 1,
+        recursive: true,
+      ),
+    ).thenAnswer((_) => Completer<Map<String, dynamic>>().future);
+
+    await pump(tester, InterfaceLayout.phone);
+    await tester.tap(find.text('Collections').first);
+    await tester.pumpAndSettle();
+    await tester.tap(switchOf('Pixar'));
+    await tester.pumpAndSettle();
+
+    expect(enabledInPrefs('Pixar'), isTrue);
   });
 
   testWidgets('on a phone a long press drags an enabled row to a new place', (
@@ -286,7 +379,15 @@ void main() {
 
     await tester.tap(find.text('General'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Live TV'));
+    await tester.tap(
+      find.descendant(
+        of: find.ancestor(
+          of: find.text('Live TV'),
+          matching: find.byType(ListTile),
+        ),
+        matching: find.byType(Switch),
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(enabledOrder().last, 'builtin:livetv');
@@ -306,9 +407,53 @@ void main() {
     expect(enabledOrder(), [...before.skip(1), before.first]);
   });
 
-  testWidgets('on TV a grouped row has no move arrows and Select ticks down '
-      'the group', (tester) async {
+  testWidgets('on TV Select opens a row\'s page and Left leaves the rows '
+      'where they are until Arrange Rows is on', (tester) async {
     await pump(tester, InterfaceLayout.tv);
+    final before = enabledOrder();
+
+    Focus.of(tester.element(find.text('Recently Added Media'))).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pumpAndSettle();
+    expect(enabledOrder(), before);
+
+    Focus.of(tester.element(find.text('Continue Watching'))).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(find.text('Show on Home'), findsOneWidget);
+  });
+
+  testWidgets('on TV a focused half of the merged tile keeps its line '
+      'readable on the focus fill', (tester) async {
+    await pump(tester, InterfaceLayout.tv);
+    final tile = find.ancestor(
+      of: find.text('Continue Watching'),
+      matching: find.byType(ListTile),
+    );
+    tester
+        .widget<Focus>(
+          find.ancestor(of: tile, matching: find.byType(Focus)).first,
+        )
+        .focusNode!
+        .requestFocus();
+    await tester.pumpAndSettle();
+
+    final line = tester.widget<Text>(
+      find.descendant(
+        of: tile,
+        matching: find.textContaining('Follow All rows'),
+      ),
+    );
+    expect(line.style?.color, AppColors.black.withValues(alpha: 0.54));
+  });
+
+  testWidgets('on TV with Arrange Rows on, a grouped row has no move arrows '
+      'and Select ticks down the group', (tester) async {
+    await pump(tester, InterfaceLayout.tv);
+    await tester.tap(find.text('Arrange Rows'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Collections').first);
     await tester.pumpAndSettle();
 

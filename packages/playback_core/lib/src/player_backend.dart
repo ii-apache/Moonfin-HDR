@@ -86,6 +86,13 @@ abstract interface class SecondarySubtitleAppearanceBackend {
   bool get supportsSecondarySubtitleColor;
 }
 
+/// A backend that adds a saved default audio delay to the one set through
+/// [PlayerBackend.setAudioDelay], so the player UI can show the total.
+abstract interface class SavedAudioDelay {
+  /// The saved default in effect for the current audio output, in seconds.
+  double get audioDelayBaseSeconds;
+}
+
 /// Keeps subtitle timing through source reloads within a viewing session.
 mixin SubtitleDelayState {
   double subtitleDelaySeconds = 0;
@@ -186,6 +193,10 @@ abstract class PlayerBackend {
     String? language,
     String? codec,
   });
+
+  /// [shadowColor] is zero for no shadow. [shadowOffset] and [shadowBlur] are
+  /// fractions of the text size, and [fontFamily] is empty for the player's
+  /// own font.
   Future<void> configureSubtitleStyle({
     int? textColor,
     int? backgroundColor,
@@ -193,6 +204,11 @@ abstract class PlayerBackend {
     double? fontSize,
     int? fontWeight,
     double? verticalOffset,
+    double? strokeScale,
+    int? shadowColor,
+    double? shadowOffset,
+    double? shadowBlur,
+    String? fontFamily,
   });
 
   Future<void> setSubtitleRendererMode(SubtitleRendererMode mode);

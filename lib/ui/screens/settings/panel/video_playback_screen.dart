@@ -11,7 +11,7 @@ class _VideoPlaybackScreen extends StatelessWidget {
       appBar: buildSettingsAppBar(context, Text(l10n.player)),
       body: ListView(
         children: [
-          const _SectionHeader('Media Player Behavior'),
+          _SectionHeader(l10n.mediaPlayerBehavior),
           adaptiveListSection(
             children: [
               if (PlatformDetection.isAndroid)
@@ -174,6 +174,41 @@ class _VideoPlaybackScreen extends StatelessWidget {
                   60000: l10n.settingsSixtySeconds,
                 },
               ),
+              if (PlatformDetection.isAppleTV)
+                EnumPreferenceTile<AppleTvClickpadSeekMode>(
+                  preference: UserPreferences.appleTvClickpadSeekMode,
+                  title: l10n.clickpadSeeking,
+                  description: l10n.clickpadSeekingDescription,
+                  icon: Icons.touch_app_outlined,
+                  labelOf: (v) => switch (v) {
+                    AppleTvClickpadSeekMode.always => l10n.always,
+                    AppleTvClickpadSeekMode.controlsVisible =>
+                      l10n.clickpadSeekingControlsVisible,
+                    AppleTvClickpadSeekMode.pausedOnly =>
+                      l10n.clickpadSeekingPausedOnly,
+                  },
+                ),
+              IntPickerPreferenceTile(
+                preference: UserPreferences.controlsHideDelay,
+                title: l10n.settingsHideControlsAfter,
+                description: l10n.settingsHideControlsAfterDescription,
+                icon: Icons.timer_outlined,
+                options: {
+                  1000: l10n.settingsOneSecond,
+                  3000: l10n.settingsThreeSeconds,
+                  5000: l10n.fiveSeconds,
+                },
+              ),
+              SliderPreferenceTile(
+                preference: UserPreferences.hdrControlsDimming,
+                title: l10n.settingsHdrControlsDimming,
+                description: l10n.settingsHdrControlsDimmingDescription,
+                icon: Icons.hdr_on,
+                min: 0,
+                max: 70,
+                divisions: 7,
+                labelOf: (value) => value == 0 ? l10n.off : '$value%',
+              ),
               SwitchPreferenceTile(
                 preference: UserPreferences.showChapterMarkers,
                 title: l10n.showChapterMarkers,
@@ -212,6 +247,12 @@ class _VideoPlaybackScreen extends StatelessWidget {
                                   l10n.gestureIndicatorInverted,
                               },
                             ),
+                ),
+                SwitchPreferenceTile(
+                  preference: UserPreferences.playerSwipeSeek,
+                  title: l10n.playerSwipeSeek,
+                  subtitle: l10n.playerSwipeSeekDescription,
+                  icon: Icons.swipe,
                 ),
               ],
               _TvSettingsListTile(

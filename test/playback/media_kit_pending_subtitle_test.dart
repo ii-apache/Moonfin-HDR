@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:moonfin/playback/media_kit_player_backend.dart';
+import 'package:moonfin/playback/subtitle_fonts.dart';
+import 'package:moonfin/preference/preference_constants.dart';
 import 'package:moonfin/preference/user_preferences.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -94,6 +98,7 @@ class _Player extends Fake implements Player {
   PlayerState get state => const PlayerState();
   final selections = <String>[];
   final opened = <String>[];
+  final volumes = <double>[];
   String? automaticSubtitleSid;
   Completer<void>? openStarted;
   Completer<void>? delayOpen;
@@ -124,6 +129,9 @@ class _Player extends Fake implements Player {
       native.properties['sid'] = automaticSubtitleSid!;
     }
   }
+
+  @override
+  Future<void> setVolume(double volume) async => volumes.add(volume);
 
   @override
   Future<void> stop() async {}
@@ -221,6 +229,44 @@ void main() {
     expect(other.opened, ['https://server/song.mp3']);
     await second.setSubtitleDelay(1.25);
     expect(second.subtitleDelaySeconds, 1.25);
+  });
+
+  test('night mode adds its labeled filter on load and decodes passthrough', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await prefs.setAudioPassthroughMode(AudioPassthroughMode.manual);
+    await prefs.set(UserPreferences.ac3PassthroughEnabled, true);
+    expect(MediaKitPlayerBackend.passthroughCodecsFor(prefs), contains(PassthroughCodec.ac3));
+
+    await prefs.set(UserPreferences.audioNightMode, true);
+    expect(MediaKitPlayerBackend.passthroughCodecsFor(prefs), isEmpty);
+    await backend.play({'url': 'https://server/a.mkv', 'autoPlay': false});
+    expect(properties['audio-spdif'], '');
+    expect(player.native.commands.where((c) => c.first == 'af'), [
+      ['af', 'remove', '@moonfin-night'],
+      ['af', 'add', MediaKitPlayerBackend.nightModeFilter],
+    ]);
+
+    player.native.commands.clear();
+    await prefs.set(UserPreferences.audioNightMode, false);
+    await backend.play({'url': 'https://server/b.mkv', 'autoPlay': false});
+    expect(properties['audio-spdif'], contains('ac3'));
+    expect(player.native.commands.where((c) => c.first == 'af'), [
+      ['af', 'remove', '@moonfin-night'],
+    ]);
+  });
+
+  test('night mode is skipped on android, whose libmpv lacks the filters', () async {
+    await prefs.setAudioPassthroughMode(AudioPassthroughMode.manual);
+    await prefs.set(UserPreferences.ac3PassthroughEnabled, true);
+    await prefs.set(UserPreferences.audioNightMode, true);
+
+    expect(MediaKitPlayerBackend.passthroughCodecsFor(prefs), contains(PassthroughCodec.ac3));
+    await backend.play({'url': 'https://server/a.mkv', 'autoPlay': false});
+    expect(properties['audio-spdif'], contains('ac3'));
+    expect(player.native.commands.where((c) => c.first == 'af'), [
+      ['af', 'remove', '@moonfin-night'],
+    ]);
   });
 
   test('seeks and track changes clear placement while dialogue gaps keep it', () async {
@@ -665,4 +711,70 @@ void main() {
       expect(player.selections, action == 'choice' ? ['17'] : isEmpty);
     });
   }
+
+  group('a picked subtitle font', () {
+    late Directory fonts;
+    setUp(() {
+      fonts = Directory.systemTemp.createTempSync('subtitle-fonts');
+      final previous = SubtitleFonts.instance;
+      SubtitleFonts.instance = SubtitleFonts(directory: () async => fonts);
+      addTearDown(() {
+        SubtitleFonts.instance = previous;
+        fonts.deleteSync(recursive: true);
+      });
+    });
+    void download() {
+      File('${fonts.path}/FiraSans-Regular.ttf').writeAsBytesSync([0, 1, 0, 0]);
+      File('${fonts.path}/FiraSans-Bold.ttf').writeAsBytesSync([0, 1, 0, 0]);
+    }
+
+    test('waits for its download, and the stroke width applies either way', () async {
+      await backend.configureSubtitleStyle(strokeColor: 0xFF000000, strokeScale: 2, fontFamily: 'Fira Sans');
+      expect(properties['sub-border-size'], '4');
+      expect(properties['sub-font'], 'Noto Sans CJK SC');
+    });
+
+    test('joins the bundled fonts on Android before the stream opens', () async {
+      final bundled = Directory.systemTemp.createTempSync('bundled-fonts');
+      addTearDown(() => bundled.deleteSync(recursive: true));
+      properties['sub-fonts-dir'] = bundled.path;
+      await prefs.set(UserPreferences.subtitlesFont, 'Fira Sans');
+      download();
+
+      final race = await startOpeningRace({});
+      expect(properties['sub-font'], 'Fira Sans');
+      expect(properties['sub-fonts-dir'], bundled.path);
+      expect(File('${bundled.path}/FiraSans-Bold.ttf').existsSync(), isTrue);
+      race.release();
+      await race.opening;
+    });
+
+    test('points libass at the download folder on desktop', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      download();
+
+      await backend.configureSubtitleStyle(fontFamily: 'Fira Sans');
+      expect(properties['sub-fonts-dir'], fonts.path);
+      expect(properties['sub-font'], 'Fira Sans');
+      await backend.configureSubtitleStyle(fontFamily: '');
+      expect(properties['sub-font'], 'sans-serif');
+    });
+  });
+
+  test('mpv plays up to 150% on Windows and Linux, 100% elsewhere', () async {
+    await backend.setVolume(200);
+    await backend.setVolume(-5);
+    expect(player.volumes, [150, 0]);
+
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    for (final (platform, ceiling) in [
+      (TargetPlatform.windows, 150.0),
+      (TargetPlatform.linux, 150.0),
+      (TargetPlatform.macOS, 100.0),
+    ]) {
+      debugDefaultTargetPlatformOverride = platform;
+      expect(maxPlayerVolume, ceiling, reason: platform.name);
+    }
+  });
 }

@@ -552,7 +552,6 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     );
     final focusColor = Color(_prefs.get(UserPreferences.focusColor).colorValue);
     final focusExpansion = _prefs.get(UserPreferences.cardFocusExpansion);
-    final suppressFocusGlow = ThemeRegistry.active.borders.focusGlow.isNotEmpty;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -605,7 +604,6 @@ class _FavoritesScreenState extends State<FavoritesScreen>
             isMobile: isMobile,
             focusColor: focusColor,
             focusExpansion: focusExpansion,
-            suppressFocusGlow: suppressFocusGlow,
             watchedBehavior: watchedBehavior,
           ),
         );
@@ -622,7 +620,6 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     required bool isMobile,
     required Color focusColor,
     required bool focusExpansion,
-    required bool suppressFocusGlow,
     required WatchedIndicatorBehavior watchedBehavior,
   }) {
     final item = items[index];
@@ -646,7 +643,6 @@ class _FavoritesScreenState extends State<FavoritesScreen>
       focusColor: focusColor,
       focusNode: _usesDpad ? getGridItemFocusNode(index) : null,
       cardFocusExpansion: focusExpansion,
-      suppressFocusGlow: suppressFocusGlow,
       isPlayed: item.isPlayed,
       isFavorite: item.isFavorite,
       unplayedCount: item.unplayedItemCount,
@@ -686,6 +682,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                 type: item.type,
                 channelId: item.channelId,
               ),
+        extra: item,
       ),
     );
   }
@@ -743,7 +740,6 @@ class _FavoritesScreenState extends State<FavoritesScreen>
         final baseTopPadding = 18.0;
         final topPadding = baseTopPadding + upwardGrowth;
         final childAspectRatio = cellWidth / (imageHeight + textHeight);
-        final suppressFocusGlow = ThemeRegistry.active.borders.focusGlow.isNotEmpty;
 
         return CustomScrollView(
           controller: _scrollController,
@@ -777,7 +773,6 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                     focusColor: focusColor,
                     focusNode: getGridItemFocusNode(index),
                     cardFocusExpansion: focusExpansion,
-                    suppressFocusGlow: suppressFocusGlow,
                     isPlayed: item.isPlayed,
                     isFavorite: item.isFavorite,
                     unplayedCount: item.unplayedItemCount,
@@ -832,6 +827,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                         type: item.type,
                         channelId: item.channelId,
                       ),
+                      extra: item,
                     ),
                   );
                   return card;
@@ -1398,7 +1394,9 @@ class _DisplaySettingsDialogState extends State<_DisplaySettingsDialog> {
               ),
             ),
             Divider(color: dividerColor),
-            _sectionHeader('Switch View'),
+            _sectionHeader(
+              AppLocalizations.of(context).favoritesSwitchViewSection,
+            ),
             _viewStyleRadioTile(vm, FavoritesViewStyle.home, 'Home View'),
             _viewStyleRadioTile(vm, FavoritesViewStyle.library, 'Library View'),
             Divider(color: dividerColor),

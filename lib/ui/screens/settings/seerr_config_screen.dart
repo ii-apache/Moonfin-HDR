@@ -4,14 +4,11 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:get_it/get_it.dart';
 import 'package:server_core/server_core.dart';
 
 import '../../../data/repositories/seerr_repository.dart';
-import '../../../data/services/local_notification_bootstrap.dart';
 import '../../../data/services/plugin_sync_service.dart';
-import '../../../data/services/seerr/seerr_api_models.dart';
 import '../../../data/services/seerr/seerr_models.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../preference/preference_constants.dart';
@@ -28,6 +25,8 @@ import '../../util/home_row_title_localizer.dart';
 import '../../widgets/focus/request_initial_focus.dart';
 import '../../widgets/settings/clean_settings_typography.dart';
 import '../../widgets/settings/preference_tiles.dart';
+import '../../widgets/settings/settings_panel.dart';
+import 'notification_settings_screen.dart';
 import 'settings_app_bar.dart';
 
 typedef _SeerrSignInAction =
@@ -48,7 +47,6 @@ class _SeerrConfigScreenState extends State<SeerrConfigScreen> {
 
   MoonfinStatusResponse? _seerrStatus;
   bool _statusLoading = false;
-  bool _canManageRequests = false;
   late List<SeerrRowConfig> _rows;
   final _focusNodes = <FocusNode>[];
 
@@ -149,23 +147,14 @@ class _SeerrConfigScreenState extends State<SeerrConfigScreen> {
     }
 
     MoonfinStatusResponse? status = _seerrStatus;
-    var canManageRequests = _canManageRequests;
     try {
       final repo = await GetIt.instance.getAsync<SeerrRepository>();
       status = await repo.checkMoonfinStatus();
-      try {
-        final user = await repo.getCurrentUser();
-        canManageRequests =
-            user.hasPermission(SeerrPermission.manageRequests);
-      } catch (_) {
-        canManageRequests = false;
-      }
     } catch (_) {}
 
     if (!mounted) return;
     setState(() {
       _seerrStatus = status;
-      _canManageRequests = canManageRequests;
       _statusLoading = false;
     });
   }
@@ -279,58 +268,6 @@ class _SeerrConfigScreenState extends State<SeerrConfigScreen> {
     await _pushSync();
     if (!mounted) return;
     setState(() {});
-  }
-
-  Future<void> _setNotifyOnNewRequests(bool value) async {
-    await _seerrPrefs.setNotifyOnNewRequests(value);
-    if (mounted) setState(() {});
-    if (value) await _requestNotificationPermission();
-    await _pushNotificationPrefs();
-  }
-
-  Future<void> _setNotifyOnLibraryAdded(bool value) async {
-    await _seerrPrefs.setNotifyOnLibraryAdded(value);
-    if (mounted) setState(() {});
-    if (value) await _requestNotificationPermission();
-    await _pushNotificationPrefs();
-  }
-
-  Future<void> _setNotifyOnIssues(bool value) async {
-    await _seerrPrefs.setNotifyOnIssues(value);
-    if (mounted) setState(() {});
-    if (value) await _requestNotificationPermission();
-    await _pushNotificationPrefs();
-  }
-
-  Future<void> _setNotifyOnNewMedia(bool value) async {
-    await _seerrPrefs.setNotifyOnNewMedia(value);
-    if (mounted) setState(() {});
-    if (value) await _requestNotificationPermission();
-    await _pushNotificationPrefs();
-  }
-
-  Future<void> _pushNotificationPrefs() async {
-    if (!GetIt.instance.isRegistered<MediaServerClient>()) return;
-    final client = GetIt.instance<MediaServerClient>();
-    await _syncService.pushNotificationPrefs(client);
-  }
-
-  Future<void> _requestNotificationPermission() async {
-    if (!PlatformDetection.isMobile) return;
-    try {
-      final plugin = LocalNotificationBootstrap.instance.plugin;
-      if (PlatformDetection.isAndroid) {
-        await plugin
-            .resolvePlatformSpecificImplementation<
-                AndroidFlutterLocalNotificationsPlugin>()
-            ?.requestNotificationsPermission();
-      } else if (PlatformDetection.isIOS) {
-        await plugin
-            .resolvePlatformSpecificImplementation<
-                IOSFlutterLocalNotificationsPlugin>()
-            ?.requestPermissions(alert: true, badge: true, sound: true);
-      }
-    } catch (_) {}
   }
 
   Future<void> _setSeerrEnabled(bool value) async {
@@ -507,6 +444,10 @@ class _SeerrConfigScreenState extends State<SeerrConfigScreen> {
           _SeerrLoginCard(
             status: _seerrStatus,
             statusLoading: _statusLoading,
+            plex:
+                GetIt.instance.isRegistered<MediaServerClient>() &&
+                GetIt.instance<MediaServerClient>().serverType ==
+                    ServerType.plex,
             onSignIn: _signInToSeerr,
             onSignOut: _signOutFromSeerr,
             firstFocusNode: _accountCardFocusNode,
@@ -617,49 +558,40 @@ class _SeerrConfigScreenState extends State<SeerrConfigScreen> {
               },
               onChanged: _pushSync,
             ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                l10n.seerrNotificationsSection.toUpperCase(),
-                style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                  color: Theme.of(context).colorScheme.primary,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 1.2,
+          if (_syncService.notificationsOffered)
+            TvFocusHighlight(
+              builder: (context, focused) => ListTile(
+                leading: Icon(
+                  Icons.notifications_outlined,
+                  color: focused
+                      ? AppColors.black.withValues(alpha: 0.54)
+                      : null,
+                ),
+                title: Text(
+                  l10n.notificationsTitle,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: focused
+                        ? AppColors.black.withValues(alpha: 0.87)
+                        : AppColorScheme.onSurface,
+                  ),
+                ),
+                subtitle: Text(
+                  l10n.notificationsSeerrLink,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: focused
+                        ? AppColors.black.withValues(alpha: 0.54)
+                        : AppColorScheme.onSurface.withValues(alpha: 0.7),
+                  ),
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => context.pushSettingsScreen(
+                  const NotificationSettingsScreen(),
                 ),
               ),
             ),
-          ),
-          if (_canManageRequests)
-            _buildNotificationToggle(
-              icon: Icons.playlist_add_check,
-              title: l10n.seerrNotifyNewRequestsTitle,
-              subtitle: l10n.seerrNotifyNewRequestsSubtitle,
-              value: _seerrPrefs.notifyOnNewRequests,
-              onChanged: _setNotifyOnNewRequests,
-            ),
-          _buildNotificationToggle(
-            icon: Icons.library_add_check_outlined,
-            title: l10n.seerrNotifyLibraryAddedTitle,
-            subtitle: l10n.seerrNotifyLibraryAddedSubtitle,
-            value: _seerrPrefs.notifyOnLibraryAdded,
-            onChanged: _setNotifyOnLibraryAdded,
-          ),
-          _buildNotificationToggle(
-            icon: Icons.report_problem_outlined,
-            title: l10n.seerrNotifyIssuesTitle,
-            subtitle: l10n.seerrNotifyIssuesSubtitle,
-            value: _seerrPrefs.notifyOnIssues,
-            onChanged: _setNotifyOnIssues,
-          ),
-          _buildNotificationToggle(
-            icon: Icons.fiber_new_outlined,
-            title: l10n.seerrNotifyNewMediaTitle,
-            subtitle: l10n.seerrNotifyNewMediaSubtitle,
-            value: _seerrPrefs.notifyOnNewMedia,
-            onChanged: _setNotifyOnNewMedia,
-          ),
         ],
         if (showSeerrSettings)
           Padding(
@@ -690,44 +622,6 @@ class _SeerrConfigScreenState extends State<SeerrConfigScreen> {
             ),
           ),
       ],
-    );
-  }
-
-  Widget _buildNotificationToggle({
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required bool value,
-    required ValueChanged<bool> onChanged,
-  }) {
-    return TvFocusHighlight(
-      builder: (context, focused) => SwitchListTile.adaptive(
-        secondary: Icon(
-          icon,
-          color: focused ? AppColors.black.withValues(alpha: 0.54) : null,
-        ),
-        title: Text(
-          title,
-          style: TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
-            color: focused
-                ? AppColors.black.withValues(alpha: 0.87)
-                : AppColorScheme.onSurface,
-          ),
-        ),
-        subtitle: Text(
-          subtitle,
-          style: TextStyle(
-            fontSize: 12,
-            color: focused
-                ? AppColors.black.withValues(alpha: 0.54)
-                : AppColorScheme.onSurface.withValues(alpha: 0.7),
-          ),
-        ),
-        value: value,
-        onChanged: onChanged,
-      ),
     );
   }
 
@@ -858,9 +752,14 @@ class _SeerrLoginCard extends StatefulWidget {
   final FocusNode firstFocusNode;
   final VoidCallback onMoveUp;
 
+  /// Signs in with the Plex account signed in to the app instead of a
+  /// Jellyfin username and password.
+  final bool plex;
+
   const _SeerrLoginCard({
     required this.status,
     required this.statusLoading,
+    this.plex = false,
     required this.onSignIn,
     required this.onSignOut,
     required this.firstFocusNode,
@@ -890,9 +789,13 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
   final _usernameTvFieldKey = GlobalKey<CustomTVTextFieldState>();
   final _passwordTvFieldKey = GlobalKey<CustomTVTextFieldState>();
 
-  String _authType = 'jellyfin';
+  late String _authType = _firstAuthType;
   bool _submitting = false;
   String? _errorMessage;
+
+  String get _firstAuthType => widget.plex ? 'plex' : 'jellyfin';
+
+  bool get _needsCredentials => _authType != 'plex';
 
   BoxDecoration _boxDecoration(BuildContext context, {required bool focused}) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -928,7 +831,8 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
   }
 
   bool get _canSignIn {
-    return !_submitting && _usernameController.text.trim().isNotEmpty;
+    return !_submitting &&
+        (!_needsCredentials || _usernameController.text.trim().isNotEmpty);
   }
 
   @override
@@ -1147,7 +1051,7 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
     if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
       if (leftFocus != null) {
         leftFocus.requestFocus();
-        _setAuthType('jellyfin');
+        _setAuthType(_firstAuthType);
       }
       return KeyEventResult.handled;
     }
@@ -1164,7 +1068,7 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
       return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-      _usernameFocus.requestFocus();
+      (_needsCredentials ? _usernameFocus : _signInFocus).requestFocus();
       return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
@@ -1177,7 +1081,7 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
   KeyEventResult _onJellyfinAuthKey(FocusNode node, KeyEvent event) {
     return _onAuthOptionKey(
       event,
-      currentAuthType: 'jellyfin',
+      currentAuthType: _firstAuthType,
       rightFocus: _localAuthFocus,
     );
   }
@@ -1218,7 +1122,8 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
       return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-      _passwordFocus.requestFocus();
+      (_needsCredentials ? _passwordFocus : widget.firstFocusNode)
+          .requestFocus();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -1419,8 +1324,8 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
           child: FocusTraversalOrder(
             order: const NumericFocusOrder(0),
             child: _buildAuthOption(
-              authType: 'jellyfin',
-              label: l10n.jellyfinAccount,
+              authType: _firstAuthType,
+              label: widget.plex ? l10n.signInWithPlex : l10n.jellyfinAccount,
               focusNode: widget.firstFocusNode,
               onKeyEvent: PlatformDetection.isTV ? _onJellyfinAuthKey : null,
             ),
@@ -1640,46 +1545,48 @@ class _SeerrLoginCardState extends State<_SeerrLoginCard> {
                 ),
                 const SizedBox(height: 14),
                 _buildAuthTypeSelector(l10n),
-                const SizedBox(height: 12),
-                FocusTraversalOrder(
-                  order: const NumericFocusOrder(1),
-                  child: _buildCredentialsField(
-                    label: isLocalAuth ? l10n.email : l10n.username,
-                    controller: _usernameController,
-                    focusNode: _usernameFocus,
-                    tvFieldKey: _usernameTvFieldKey,
-                    tvType: TextFieldType.other,
-                    obscureText: false,
-                    textInputAction: TextInputAction.next,
-                    keyboardType: isLocalAuth
-                        ? TextInputType.emailAddress
-                        : TextInputType.text,
-                    autofillHints: [
-                      if (isLocalAuth)
-                        AutofillHints.email
-                      else
-                        AutofillHints.username,
-                    ],
-                    onSubmitted: () => _passwordFocus.requestFocus(),
-                    onTvKey: _onUsernameKey,
+                if (_needsCredentials) ...[
+                  const SizedBox(height: 12),
+                  FocusTraversalOrder(
+                    order: const NumericFocusOrder(1),
+                    child: _buildCredentialsField(
+                      label: isLocalAuth ? l10n.email : l10n.username,
+                      controller: _usernameController,
+                      focusNode: _usernameFocus,
+                      tvFieldKey: _usernameTvFieldKey,
+                      tvType: TextFieldType.other,
+                      obscureText: false,
+                      textInputAction: TextInputAction.next,
+                      keyboardType: isLocalAuth
+                          ? TextInputType.emailAddress
+                          : TextInputType.text,
+                      autofillHints: [
+                        if (isLocalAuth)
+                          AutofillHints.email
+                        else
+                          AutofillHints.username,
+                      ],
+                      onSubmitted: () => _passwordFocus.requestFocus(),
+                      onTvKey: _onUsernameKey,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                FocusTraversalOrder(
-                  order: const NumericFocusOrder(2),
-                  child: _buildCredentialsField(
-                    label: l10n.password,
-                    controller: _passwordController,
-                    focusNode: _passwordFocus,
-                    tvFieldKey: _passwordTvFieldKey,
-                    tvType: TextFieldType.password,
-                    obscureText: true,
-                    textInputAction: TextInputAction.done,
-                    keyboardType: TextInputType.visiblePassword,
-                    onSubmitted: _submitSignIn,
-                    onTvKey: _onPasswordKey,
+                  const SizedBox(height: 12),
+                  FocusTraversalOrder(
+                    order: const NumericFocusOrder(2),
+                    child: _buildCredentialsField(
+                      label: l10n.password,
+                      controller: _passwordController,
+                      focusNode: _passwordFocus,
+                      tvFieldKey: _passwordTvFieldKey,
+                      tvType: TextFieldType.password,
+                      obscureText: true,
+                      textInputAction: TextInputAction.done,
+                      keyboardType: TextInputType.visiblePassword,
+                      onSubmitted: _submitSignIn,
+                      onTvKey: _onPasswordKey,
+                    ),
                   ),
-                ),
+                ],
                 if (_errorMessage != null) ...[
                   const SizedBox(height: 10),
                   Text(

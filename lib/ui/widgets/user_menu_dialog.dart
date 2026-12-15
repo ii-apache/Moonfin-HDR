@@ -15,15 +15,19 @@ import '../../auth/repositories/session_repository.dart';
 import '../../auth/repositories/user_repository.dart';
 import '../../auth/services/silo_household.dart';
 import '../../auth/store/authentication_store.dart';
+import '../../data/services/avatar_pack_service.dart';
 import '../../data/services/media_server_client_factory.dart';
 import '../../l10n/app_localizations.dart';
 import '../../data/services/pin_guard.dart';
+import '../../data/services/plugin_sync_service.dart';
+import '../../data/services/profile_picture_service.dart';
 import '../../data/services/server_pin_service.dart';
 import '../../util/platform_detection.dart';
 import '../../util/signed_in_server_features.dart';
 import '../../util/silo_failure_message.dart';
 import '../navigation/destinations.dart';
 import 'adaptive/adaptive_dialog.dart';
+import 'avatar_picker.dart';
 import '../screens/auth/silo_profile_unlock.dart';
 import '../screens/settings/settings_side_panel.dart';
 import 'navigation_layout.dart';
@@ -32,8 +36,12 @@ import 'pin_entry_dialog.dart';
 import 'remote_control_dialog.dart';
 import 'settings/settings_panel.dart';
 import 'profile_carousel.dart';
+import 'focus/menu_action_row.dart';
+import 'focus/focus_theme.dart';
 
 enum _AccountDialogAction { quickConnect }
+
+enum _PictureAction { change, avatar, remove }
 
 void showUserMenu(BuildContext context) {
   final shown = PlatformDetection.useMobileUi
@@ -86,6 +94,22 @@ class _AccountDialogState extends State<_AccountDialog> {
 
   bool _busy = false;
   final _carouselFocus = FocusNode();
+
+  // Both null when the picture can't be changed here, like on Plex, when the
+  // server doesn't allow it, or on a TV without Moonbase's avatar pack.
+  ProfilePictureService? _picture;
+  UserImageUpload? _pictureRules;
+
+  // Whether Moonbase offers its avatar pack and the picture can be changed.
+  bool _avatarsOffered = false;
+
+  // Set from the picker until the refresh is done. Other actions wait, so the
+  // change can't land on a profile switched to in the meantime.
+  bool _pictureBusy = false;
+
+  // Only while sending, for the avatar's spinner.
+  bool _pictureSending = false;
+  String? _pictureError;
   int _selected = 0;
 
   String? get _activeServerId => _sessionRepo.activeServerId;
@@ -95,6 +119,147 @@ class _AccountDialogState extends State<_AccountDialog> {
   void initState() {
     super.initState();
     _loadAccounts();
+    _loadPictureRules();
+  }
+
+  Future<void> _loadPictureRules() async {
+    final serverId = _activeServerId;
+    final userId = _activeUserId;
+    final avatars =
+        GetIt.instance.isRegistered<PluginSyncService>() &&
+        GetIt.instance<PluginSyncService>().avatarsSupported;
+    // TVs have no file picker, so there only the avatar pack can change it.
+    if ((PlatformDetection.isTV && !avatars) ||
+        serverId == null ||
+        userId == null ||
+        !GetIt.instance.isRegistered<MediaServerClient>() ||
+        !GetIt.instance.isRegistered<UserRepository>()) {
+      return;
+    }
+    final service = ProfilePictureService(
+      GetIt.instance<MediaServerClient>(),
+      _authStore,
+      GetIt.instance<UserRepository>(),
+      serverId: serverId,
+      userId: userId,
+    );
+    final UserImageUpload? rules;
+    try {
+      rules = await service.rules();
+    } catch (e) {
+      // Keeps whatever was read before.
+      ServerLog.network(
+        "Couldn't read profile picture support",
+        level: ServerLogLevel.warning,
+        error: e,
+      );
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _picture = rules == null ? null : service;
+      _pictureRules = rules;
+      _avatarsOffered = avatars && rules != null;
+    });
+  }
+
+  /// [chosen] skips the menu, for the TV's own Choose an avatar button.
+  Future<void> _openPictureMenu(
+    Offset position, {
+    _PictureAction? chosen,
+  }) async {
+    final service = _picture;
+    final rules = _pictureRules;
+    final account = _activeAccount;
+    if (service == null || rules == null || account == null) return;
+    if (_busy || _pictureBusy) return;
+    final hasPicture = account.user.imageTag?.isNotEmpty ?? false;
+    final action =
+        chosen ??
+        await OverlaySheetController.show<_PictureAction>(
+          context,
+          anchor: PlatformDetection.useMobileUi ? null : position,
+          builder: (_) => _PictureMenu(
+            canUpload: !PlatformDetection.isTV,
+            canChooseAvatar: _avatarsOffered,
+            canRemove: hasPicture && rules.removable,
+          ),
+        );
+    if (action == null || !mounted || _busy || _pictureBusy) return;
+
+    setState(() {
+      _pictureError = null;
+      _pictureBusy = true;
+    });
+    // Stays busy until the rules are read again, since Silo can only remove
+    // an uploaded picture.
+    try {
+      var next = action;
+      if (action == _PictureAction.avatar) {
+        final uploadPhoto = await showAvatarPicker(
+          context,
+          avatars: AvatarPackService(GetIt.instance<MediaServerClient>()),
+          pictures: service,
+          rules: rules,
+          current: ProfileEntry(
+            id: account.user.id,
+            name: account.user.name,
+            avatarUrl: _avatarUrl(account),
+          ),
+        );
+        // The picker may have saved an avatar before it closed.
+        if (mounted) await _loadAccounts();
+        if (mounted) await _loadPictureRules();
+        if (!uploadPhoto || !mounted) return;
+        next = _PictureAction.change;
+      }
+      if (!await _sendPicture(service, rules, next, account)) return;
+      if (mounted) await _loadAccounts();
+      if (mounted) await _loadPictureRules();
+    } finally {
+      if (mounted) setState(() => _pictureBusy = false);
+    }
+  }
+
+  /// False when no file was picked or the change failed.
+  Future<bool> _sendPicture(
+    ProfilePictureService service,
+    UserImageUpload rules,
+    _PictureAction action,
+    _StoredAccount account,
+  ) async {
+    final l10n = AppLocalizations.of(context);
+    try {
+      if (action == _PictureAction.change) {
+        final file = await service.pick(rules);
+        if (file == null || !mounted) return false;
+        setState(() => _pictureSending = true);
+        await service.upload(file);
+      } else {
+        setState(() => _pictureSending = true);
+        await service.remove();
+      }
+      return true;
+    } on ProfilePictureUnsupported {
+      if (mounted) {
+        setState(
+          () => _pictureError = l10n.profilePictureUnsupported(
+            account.server.serverType.productName,
+          ),
+        );
+      }
+      return false;
+    } catch (e) {
+      ServerLog.network(
+        'Profile picture change failed',
+        level: ServerLogLevel.error,
+        error: e,
+      );
+      if (mounted) setState(() => _pictureError = l10n.profilePictureFailed);
+      return false;
+    } finally {
+      if (mounted) setState(() => _pictureSending = false);
+    }
   }
 
   Future<void> _loadAccounts() async {
@@ -116,6 +281,7 @@ class _AccountDialogState extends State<_AccountDialog> {
       final active = _accounts.indexWhere(_isActive);
       _selected = active < 0 ? 0 : active;
     });
+    _refreshSiloAvatars();
     if (_accounts.isNotEmpty && !PlatformDetection.useMobileUi) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _carouselFocus.requestFocus();
@@ -134,10 +300,31 @@ class _AccountDialogState extends State<_AccountDialog> {
         account.user.id == _activeUserId;
   }
 
+  /// Records the avatars of the other Silo accounts shown, then redraws with
+  /// them.
+  void _refreshSiloAvatars() {
+    if (!GetIt.instance.isRegistered<MediaServerClientFactory>()) return;
+    final clients = GetIt.instance<MediaServerClientFactory>();
+    final servers = {
+      for (final account in _accounts)
+        if (account.server.serverType == ServerType.silo)
+          account.server.id: account.server,
+    };
+    for (final server in servers.values) {
+      refreshSiloAvatars(clients, _authStore, server).then((recorded) {
+        if (recorded && mounted) setState(() {});
+      });
+    }
+  }
+
   String? _avatarUrl(_StoredAccount account) {
     final apiKey = account.user.accessToken;
     if (apiKey.isEmpty) return null;
 
+    // Plex keeps every account's avatar on plex.tv, so no client is needed.
+    if (account.server.serverType == ServerType.plex) {
+      return 'https://plex.tv/users/${account.user.id}/avatar';
+    }
     if (!account.server.serverType.hasJellyfinUserImagePath) {
       if (!GetIt.instance.isRegistered<MediaServerClientFactory>()) return null;
       return siloProfileImageUrl(
@@ -157,7 +344,7 @@ class _AccountDialogState extends State<_AccountDialog> {
   }
 
   Future<void> _switchAccount(_StoredAccount account) async {
-    if (_busy) return;
+    if (_busy || _pictureBusy) return;
 
     if (_isActive(account)) {
       if (mounted) Navigator.of(context).pop();
@@ -179,7 +366,7 @@ class _AccountDialogState extends State<_AccountDialog> {
       store: GetIt.instance<PreferenceStore>(),
       service: GetIt.instance<ServerPinService>(),
       userId: account.user.id,
-      serverAddress: account.server.address,
+      server: account.server,
       accessToken: account.user.accessToken,
     );
     await guard.refresh();
@@ -232,19 +419,10 @@ class _AccountDialogState extends State<_AccountDialog> {
     );
   }
 
+  /// Signs the active user out. For a Silo profile that is the whole
+  /// account: every stored profile of it goes and its login ends, whichever
+  /// profile is in use.
   Future<void> _signOutCurrent() async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    await _sessionRepo.destroyCurrentSession();
-
-    if (!mounted) return;
-    Navigator.of(context).pop();
-    context.go(Destinations.serverSelect);
-  }
-
-  /// Signs every stored profile of the active Silo account out and ends
-  /// its login. "Sign out" leaves the account's other profiles.
-  Future<void> _signOutSiloAccount() async {
     if (_busy) return;
     setState(() => _busy = true);
     await _sessionRepo.signOutSiloAccount();
@@ -258,11 +436,12 @@ class _AccountDialogState extends State<_AccountDialog> {
     if (_busy) return;
     setState(() => _busy = true);
 
-    await _sessionRepo.destroyCurrentSession();
+    // A Silo household's login ends on Silo too, not only on this device.
+    await _sessionRepo.signOutSiloAccount();
     await _serverRepo.loadStoredServers();
     final serverIds = _serverRepo.servers.map((s) => s.id).toList();
     for (final id in serverIds) {
-      await _serverRepo.deleteServer(id);
+      await _sessionRepo.removeServer(id);
     }
 
     if (!mounted) return;
@@ -298,6 +477,8 @@ class _AccountDialogState extends State<_AccountDialog> {
         : account.user.siloHasPin
         ? ProfileBadge.pin
         : ProfileBadge.none,
+    canEditPicture: _isActive(account) && _pictureRules != null,
+    pictureBusy: _isActive(account) && _pictureSending,
   );
 
   Widget _buildAccountSubtitle(_StoredAccount account) {
@@ -314,6 +495,14 @@ class _AccountDialogState extends State<_AccountDialog> {
             l10n.accountActive,
             color: Theme.of(context).colorScheme.primary,
           ),
+          if (_pictureError case final error?) ...[
+            const SizedBox(height: 4),
+            ProfileStatusLine(
+              error,
+              icon: Icons.error_outline,
+              color: Theme.of(context).colorScheme.error,
+            ),
+          ],
         ] else if (account.user.siloHasPin) ...[
           const SizedBox(height: 4),
           ProfileStatusLine(l10n.pinRequired, icon: Icons.lock_outline),
@@ -342,19 +531,25 @@ class _AccountDialogState extends State<_AccountDialog> {
       icon: icon,
       danger: danger,
       compact: compact,
-      onPressed: _busy ? null : onPressed,
+      onPressed: _busy || _pictureBusy ? null : onPressed,
       focusColor: danger ? _danger : focusColor,
     );
 
     return [
+      // A remote may have no menu key to open the carousel's picture menu.
+      if (PlatformDetection.isTV && _avatarsOffered)
+        action(
+          l10n.avatarPickerTitle,
+          () => _openPictureMenu(Offset.zero, chosen: _PictureAction.avatar),
+          icon: Icons.face_outlined,
+        ),
       // Phones add a user from the + at the end of the avatar row.
       if (!compact) action(l10n.addUser, _addUser, icon: Icons.person),
       if (!PlatformDetection.isWeb)
         action(l10n.selectServer, _changeServer, icon: Icons.home),
       action(l10n.signOut, _signOutCurrent),
-      if (_sessionRepo.activeUserHasSiloSiblings)
-        action(l10n.siloSignOutAccount, _signOutSiloAccount),
-      if (_accounts.length > 1)
+      // A lone Silo household is already all signed out by "Sign out".
+      if (_accounts.length > 1 + _sessionRepo.activeSiloSiblingCount)
         action(l10n.signOutAllUsers, _signOutAll, danger: true),
       if (showAppActions) ...[
         action(l10n.settings, () async {
@@ -438,6 +633,9 @@ class _AccountDialogState extends State<_AccountDialog> {
                       focusNode: _carouselFocus,
                       onSelected: (index) => setState(() => _selected = index),
                       onActivate: (index) => _switchAccount(_accounts[index]),
+                      onEditPicture: (_, position) =>
+                          _openPictureMenu(position),
+                      editPictureLabel: l10n.profilePictureEditHint,
                       subtitle: _accounts.isEmpty
                           ? null
                           : _buildAccountSubtitle(_accounts[_selected]),
@@ -500,6 +698,8 @@ class _AccountDialogState extends State<_AccountDialog> {
                 onNext: _selected < _accounts.length - 1
                     ? () => setState(() => _selected++)
                     : null,
+                onEditPicture: _openPictureMenu,
+                editPictureLabel: l10n.profilePictureEditHint,
               ),
               const SizedBox(height: 24),
             ],
@@ -507,7 +707,7 @@ class _AccountDialogState extends State<_AccountDialog> {
               entries: entries,
               selected: _selected,
               onSelected: (index) => setState(() => _selected = index),
-              onAdd: _busy ? null : _addUser,
+              onAdd: _busy || _pictureBusy ? null : _addUser,
               addLabel: l10n.addUser,
             ),
             if (selected != null) ...[
@@ -516,7 +716,9 @@ class _AccountDialogState extends State<_AccountDialog> {
                 label: _isActive(selected)
                     ? l10n.continueAsUser(selected.user.name)
                     : l10n.switchToUser(selected.user.name),
-                onPressed: _busy ? null : () => _switchAccount(selected),
+                onPressed: _busy || _pictureBusy
+                    ? null
+                    : () => _switchAccount(selected),
               ),
             ],
             const SizedBox(height: 16),
@@ -919,6 +1121,86 @@ class _ActionButtonState extends State<_ActionButton> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PictureMenu extends StatelessWidget {
+  const _PictureMenu({
+    required this.canUpload,
+    required this.canChooseAvatar,
+    required this.canRemove,
+  });
+
+  final bool canUpload;
+  final bool canChooseAvatar;
+  final bool canRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final first = canUpload
+        ? _PictureAction.change
+        : canChooseAvatar
+        ? _PictureAction.avatar
+        : _PictureAction.remove;
+    Widget row(_PictureAction action, IconData icon, String label) =>
+        MenuActionRow(
+          icon: icon,
+          label: label,
+          autofocus: action == first,
+          color: action == _PictureAction.remove
+              ? theme.colorScheme.error
+              : null,
+          onPressed: () => OverlaySheetController.closeAdaptive<_PictureAction>(
+            context,
+            result: action,
+          ),
+        );
+    return Material(
+      color: Colors.transparent,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 300),
+        child: Container(
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surface,
+            borderRadius: AppRadius.circular(FocusTheme.defaultBorderRadius),
+            boxShadow: [
+              BoxShadow(
+                color: AppColorScheme.scrim.withValues(alpha: 0.4),
+                blurRadius: 24,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (canUpload)
+                row(
+                  _PictureAction.change,
+                  Icons.photo_camera_outlined,
+                  l10n.profilePictureChange,
+                ),
+              if (canChooseAvatar)
+                row(
+                  _PictureAction.avatar,
+                  Icons.face_outlined,
+                  l10n.avatarPickerTitle,
+                ),
+              if (canRemove)
+                row(
+                  _PictureAction.remove,
+                  Icons.delete_outline,
+                  l10n.profilePictureRemove,
+                ),
+            ],
           ),
         ),
       ),

@@ -55,6 +55,7 @@ void main() {
     'collectionsRowSortOrder',
     'confirmExit',
     'continueWatchingDefaultAction',
+    'controlsHideDelay',
     'crashReportsEnabled',
     'customThemeId',
     'dateFormat',
@@ -67,15 +68,21 @@ void main() {
     'detailButtonOrderDesktop',
     'detailButtonOrderMobile',
     'detailButtonOrderTv',
+    'detailButtonsMaxVisible',
     'detailExpandedTabs',
     'detailMetadataOrderDesktop',
     'detailMetadataOrderMobile',
     'detailMetadataOrderTv',
     'detailScreenStyle',
+    'detailOriginalTitleMode',
+    'libraryOriginalTitleMode',
+    'detailShowFullDate',
     'detailShowTechnicalDetails',
     'detailTrailersExternal',
     'detailUseSeriesThumbnails',
     'detailsBackdropEnabled',
+    'detailsBackdropIntervalMs',
+    'detailsBackdropShuffle',
     'detailsBackdropSize',
     'detailsScreenBlur',
     'diagnosticLoggingEnabled',
@@ -97,6 +104,7 @@ void main() {
     'downloadStorageLimitMb',
     'downloadWifiOnly',
     'enableMultiServerLibraries',
+    'mergeLibrariesByType',
     'enableRadarrCalendar',
     'enableSonarrCalendar',
     'epgMobileView',
@@ -113,6 +121,7 @@ void main() {
     'genresRowSortOrder',
     'glassQuality',
     'groupItemsIntoCollections',
+    'hdrControlsDimming',
     'hiddenContinueWatchingItems',
     'hiddenDetailButtonsDesktop',
     'hiddenDetailButtonsMobile',
@@ -129,9 +138,17 @@ void main() {
     'hiddenOsdButtonsTv',
     'hideBackdropsInLibraries',
     'hideDetailsMediaDescription',
+    'hideDetailsMediaDescriptionMovie',
+    'hideDetailsMediaDescriptionShow',
+    'hideDetailsMediaDescriptionSeason',
+    'hideDetailsMediaDescriptionEpisode',
+    'hideDetailsMediaDescriptionBoxSet',
     'hideHomeMediaDescription',
     'hideHomeUnwatchedCount',
     'hideHomeWatchProgress',
+    'hideLibraryUnwatchedCount',
+    'hideLibraryWatchProgress',
+    'hideWatchedInRecentRows',
     'homeBackdropEnabled',
     'homeBackdropStyle',
     'homeImageTypeContinueWatching',
@@ -144,6 +161,7 @@ void main() {
     'homeRowsMdblistShowRatingNames',
     'homeRowsTmdbEpisodeRatingsEnabled',
     'homeRowsStyle',
+    'homeRowTypes',
     'modernHomeRowsPadding',
     'classicHomeRowsPadding',
     'modernCardsOnMyMediaRow',
@@ -152,11 +170,13 @@ void main() {
     'imdbMostPopularTvShowsEnabled',
     'imdbTop250MoviesEnabled',
     'imdbTop250TvShowsEnabled',
-    'imdbTopEnglishMoviesEnabled',
     'imdbRowsSortBy',
     'imdbRowsSortOrder',
     'interfaceStyle',
     'keyboardStyle',
+    'kidsModeGameIds',
+    'kidsModeMovieIds',
+    'kidsModeShowIds',
     'languageOverride',
     'libraryCardTitles',
     'libraryPosterSize',
@@ -187,9 +207,14 @@ void main() {
     'mediaBarLibraryIds',
     'mediaBarNewReleaseBanner',
     'mediaBarNewReleaseDays',
+    'mediaBarNewReleaseKinds',
+    'mediaBarNewMovieDays',
+    'mediaBarNewMovieDetail',
+    'mediaBarFollowedFirst',
     'mediaBarOpacity',
     'mediaBarOverlayColor',
     'mediaBarRowPeek',
+    'mediaBarSortOrder',
     'mediaBarSourceType',
     'mediaBarTrailerAudio',
     'mediaBarTrailerCaptions',
@@ -203,11 +228,14 @@ void main() {
     'mergeContinueWatchingNextUp',
     'mergeRadarrSonarrCalendars',
     'mergeRecentRowsByType',
+    'minimalistEpisodeDetails',
     'navbarAlwaysExpanded',
     'navbarColor',
     'navbarOpacity',
     'navbarPosition',
     'bottomNavbarStyle',
+    'topNavbarStyle',
+    'sidebarStyle',
     'bottomNavbarTabs',
     'nextUpBehavior',
     'nextUpMaxDays',
@@ -220,6 +248,7 @@ void main() {
     'personPageGroupItems',
     'personPageSortOption',
     'personalRatingStyle',
+    'personalRatingIntervals',
     'musicPlaybackTimeDisplay',
     'pgsDirectPlay',
     'playbackTimeAboveCenter',
@@ -242,6 +271,8 @@ void main() {
     'preferTextSubtitles',
     'previewAudioEnabled',
     'previewVolume',
+    'quickSubtitleToggle',
+    'quickSubtitleToggleToast',
     'radarrCalendarShowCinema',
     'radarrCalendarShowDate',
     'radarrCalendarHideDownloaded',
@@ -264,6 +295,7 @@ void main() {
     'screensaverComponent',
     'screensaverContentType',
     'screensaverDimming',
+    'screensaverDuringAudio',
     'screensaverEnabled',
     'screensaverExcludedGenres',
     'screensaverLibraryIds',
@@ -318,6 +350,7 @@ void main() {
     'sinceYouWatchedSourceType',
     'skipBackLength',
     'skipForwardLength',
+    'sleepAfterIdle',
     'sonarrCalendarHideDownloaded',
     'sonarrCalendarShowDate',
     'sonarrCalendarShowEpisodeInfo',
@@ -328,6 +361,7 @@ void main() {
     'subtitleMode',
     'subtitleTextStrokeColor',
     'subtitlesBackgroundColor',
+    'subtitlesFont',
     'subtitlesHdrBackgroundColor',
     'subtitlesHdrOffsetPosition',
     'subtitlesHdrSeparate',
@@ -336,6 +370,11 @@ void main() {
     'subtitlesHdrTextStrokeColor',
     'subtitlesHdrTextWeight',
     'subtitlesOffsetPosition',
+    'subtitlesShadow',
+    'subtitlesShadowBlur',
+    'subtitlesShadowIntensity',
+    'subtitlesShadowOffset',
+    'subtitlesStrokeWidth',
     'subtitlesTextColor',
     'subtitlesTextSize',
     'subtitlesTextWeight',
@@ -380,6 +419,9 @@ void main() {
     'useDetailedSubHeadings',
     'videoStartDelay',
     'visualTheme',
+    'watchPartyAlerts',
+    'watchPartyChatOverlay',
+    'watchPartyService',
     'watchedIndicator',
   };
 
@@ -409,12 +451,26 @@ void main() {
       }
     });
 
-    test('only the API keys are receive-only', () {
+    test('the button count travels as the int the other apps send', () {
+      final field = syncedFields.singleWhere(
+        (f) => f.serverKey == 'detailButtonsMaxVisible',
+      );
+      expect(field.pref, UserPreferences.detailButtonsMaxVisible);
+      expect(field.codec, SyncCodec.integer);
+    });
+
+    test('only the API keys and the Kids Mode picks are receive-only', () {
       final receiveOnly = syncedFields
           .where((f) => f.receiveOnly)
           .map((f) => f.serverKey)
           .toSet();
-      expect(receiveOnly, {'mdblistApiKey', 'tmdbApiKey'});
+      expect(receiveOnly, {
+        'mdblistApiKey',
+        'tmdbApiKey',
+        'kidsModeShowIds',
+        'kidsModeMovieIds',
+        'kidsModeGameIds',
+      });
     });
 
     // A synced field that isn't scoped per server and user carries one server's value onto

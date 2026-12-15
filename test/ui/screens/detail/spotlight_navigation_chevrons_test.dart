@@ -156,6 +156,7 @@ void main() {
         rawData: {'Id': 'feat-1', 'Name': 'Feature 1', 'Type': 'SpecialFeature'},
       ),
     ]);
+    when(() => vm.extras).thenReturn(vm.features);
     when(() => vm.similar).thenReturn([
       AggregatedItem(
         id: 'sim-1',
@@ -197,6 +198,7 @@ void main() {
     when(() => vm.ratings).thenReturn({});
     when(() => vm.supportsNumericUserRatings).thenReturn(false);
     when(() => vm.supportsPersonalRating).thenReturn(true);
+    when(() => vm.actionsSettled).thenReturn(true);
     when(() => vm.searchesYouTubeForTrailer).thenReturn(false);
     when(() => vm.isRatingMutationInProgress).thenReturn(false);
     when(() => vm.contextSeasonId).thenReturn(null);

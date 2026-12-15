@@ -51,6 +51,8 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
   int _detailsRequest = 0;
   int _columns = 1;
   Timer? _pickTimer;
+  BookScope? _pendingScope;
+  LibrarySortBy? _pendingSort;
 
   @override
   String get libraryId => widget.libraryId;
@@ -85,11 +87,22 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
       vm.genre == null &&
       (vm.resumeRow?.items.isNotEmpty ?? false);
 
-  /// Runs [pick] once the D-pad stops on a pill, since pill tabs pick on
-  /// every arrow press.
-  void _pickSoon(VoidCallback pick) {
+  /// Shows the pills' new picks at once and applies them once the D-pad
+  /// stops, since pill tabs pick on every arrow press.
+  void _pickSoon({BookScope? scope, LibrarySortBy? sort}) {
+    setState(() {
+      _pendingScope = scope ?? _pendingScope;
+      _pendingSort = sort ?? _pendingSort;
+    });
     _pickTimer?.cancel();
-    _pickTimer = Timer(const Duration(milliseconds: 400), pick);
+    _pickTimer = Timer(const Duration(milliseconds: 400), () {
+      final scope = _pendingScope;
+      final sort = _pendingSort;
+      _pendingScope = null;
+      _pendingSort = null;
+      if (scope != null) vm.setScope(scope);
+      if (sort != null) _setSort(sort);
+    });
   }
 
   void _select(AggregatedItem item, int index) {
@@ -103,16 +116,18 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
       _details = null;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final row = sectionKey('title:row:${index - index % _columns}');
-      final rowContext = row.currentContext;
-      if (rowContext != null) {
+      final panelContext = sectionKey('title:panel').currentContext;
+      final targetContext = panelContext ??
+          sectionKey('title:row:${index - index % _columns}').currentContext;
+      if (targetContext != null) {
         Scrollable.ensureVisible(
-          rowContext,
+          targetContext,
           alignment: 0.05,
           duration: const Duration(milliseconds: 240),
           curve: Curves.easeInOut,
         );
       }
+      if (wide) node('panel:read').requestFocus();
     });
     unawaited(() async {
       Map<String, dynamic>? details;
@@ -134,7 +149,11 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
     _detailsRequest++;
     final index = vm.paneItems.indexWhere((item) => item.id == open);
     setState(() => _open = null);
-    if (index >= 0) node('title:$index').requestFocus();
+    if (index >= 0) {
+      final focus = node('title:$index');
+      focus.requestFocus();
+      reveal(focus);
+    }
   }
 
   void _setSort(LibrarySortBy sort) {
@@ -191,7 +210,7 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
         ? vm.availableScopes
         : const <BookScope>[];
     final count = vm.titleCountFor(vm.scope);
-    final sortIndex = _sorts.indexOf(vm.titleSort);
+    final sortIndex = _sorts.indexOf(_pendingSort ?? vm.titleSort);
     bool vertical(bool isUp) {
       move(headerIndex, isUp);
       return true;
@@ -207,9 +226,11 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
         if (scopes.isNotEmpty)
           SlidingPillTabs(
             labels: [for (final scope in scopes) bookScopeTitle(l10n, scope)],
-            selectedIndex: scopes.indexOf(vm.scope).clamp(0, scopes.length - 1),
+            selectedIndex: scopes
+                .indexOf(_pendingScope ?? vm.scope)
+                .clamp(0, scopes.length - 1),
             focusNode: node('scope'),
-            onChanged: (index) => _pickSoon(() => vm.setScope(scopes[index])),
+            onChanged: (index) => _pickSoon(scope: scopes[index]),
             onVerticalNavigation: vertical,
             onExitLeft: leaveLeft,
             onExitRight: node('sort').requestFocus,
@@ -218,7 +239,7 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
           labels: [for (final sort in _sorts) librarySortLabel(sort, l10n)],
           selectedIndex: sortIndex < 0 ? 0 : sortIndex,
           focusNode: node('sort'),
-          onChanged: (index) => _pickSoon(() => _setSort(_sorts[index])),
+          onChanged: (index) => _pickSoon(sort: _sorts[index]),
           onVerticalNavigation: vertical,
           onExitLeft: scopes.isEmpty ? leaveLeft : node('scope').requestFocus,
           onExitRight: node('filter').requestFocus,
@@ -399,8 +420,17 @@ class _BookTitlesScreenState extends BookCategoryState<BookTitlesScreen> {
         : vm.isComicItem(item)
         ? l10n.bookFormatComic
         : l10n.bookFormatBook;
-    void up() => node('title:$cardIndex').requestFocus();
-    void down() => below?.requestFocus();
+    void up() {
+      final focus = node('title:$cardIndex');
+      focus.requestFocus();
+      reveal(focus);
+    }
+
+    void down() {
+      if (below == null) return;
+      below.requestFocus();
+      reveal(below);
+    }
 
     final buttons = [
       MusicPillButton(

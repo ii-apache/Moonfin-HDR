@@ -1,7 +1,11 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:moonfin_design/moonfin_design.dart';
 
+import '../../util/platform_detection.dart';
 import 'user_avatar_image.dart';
 
 enum ProfileBadge { none, active, pin }
@@ -12,12 +16,16 @@ class ProfileEntry {
     required this.name,
     this.avatarUrl,
     this.badge = ProfileBadge.none,
+    this.canEditPicture = false,
+    this.pictureBusy = false,
   });
 
   final String id;
   final String name;
   final String? avatarUrl;
   final ProfileBadge badge;
+  final bool canEditPicture;
+  final bool pictureBusy;
 }
 
 const _initialsColors = [
@@ -101,6 +109,23 @@ class ProfileAvatar extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (entry.pictureBusy)
+                  Positioned.fill(
+                    child: ClipOval(
+                      child: ColoredBox(
+                        color: Colors.black.withValues(alpha: 0.45),
+                        child: Center(
+                          child: SizedBox.square(
+                            dimension: size * 0.3,
+                            child: const CircularProgressIndicator(
+                              color: Colors.white,
+                              strokeWidth: 3,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 if (ringColor != null)
                   Positioned(
                     left: -2 * ring,
@@ -164,11 +189,18 @@ class _Badge extends StatelessWidget {
 }
 
 class ProfileStatusLine extends StatelessWidget {
-  const ProfileStatusLine(this.text, {super.key, this.icon, this.color});
+  const ProfileStatusLine(
+    this.text, {
+    super.key,
+    this.icon,
+    this.color,
+    this.maxLines = 1,
+  });
 
   final String text;
   final IconData? icon;
   final Color? color;
+  final int maxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -189,7 +221,7 @@ class ProfileStatusLine extends StatelessWidget {
           child: Text(
             text,
             style: resolved,
-            maxLines: 1,
+            maxLines: maxLines,
             overflow: TextOverflow.ellipsis,
           ),
         ),
@@ -198,8 +230,47 @@ class ProfileStatusLine extends StatelessWidget {
   }
 }
 
+class _EditPictureButton extends StatelessWidget {
+  const _EditPictureButton({required this.label, required this.onPressed});
+
+  final String label;
+  final ValueChanged<Offset> onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: label,
+      child: Tooltip(
+        message: label,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTapUp: (details) => onPressed(details.globalPosition),
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: const Color(0xFF1C2238),
+                border: Border.all(color: _badgeCutout, width: 3),
+              ),
+              child: const Icon(
+                Icons.photo_camera_outlined,
+                size: 22,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// The TV and desktop account picker: the selected profile big in the
-/// middle, with two neighbors either side getting smaller and fainter.
+/// middle, a fainter neighbor either side, and as many small, faint ones past
+/// those as fit the width.
 ///
 /// Left and Right move the selection, Select activates it. A click on a
 /// neighbor selects it and a click on the middle one activates it.
@@ -210,6 +281,8 @@ class ProfileCarousel extends StatefulWidget {
     required this.selected,
     required this.onSelected,
     required this.onActivate,
+    this.onEditPicture,
+    this.editPictureLabel = '',
     this.subtitle,
     this.focusNode,
     this.autofocus = false,
@@ -219,6 +292,12 @@ class ProfileCarousel extends StatefulWidget {
   final int selected;
   final ValueChanged<int> onSelected;
   final ValueChanged<int> onActivate;
+
+  /// Called with where to open the picture menu, for a middle profile that
+  /// can change its picture. It comes from the camera button, a right click,
+  /// a long press or the menu key.
+  final void Function(int index, Offset position)? onEditPicture;
+  final String editPictureLabel;
 
   /// Lines under the selected profile's name.
   final Widget? subtitle;
@@ -231,6 +310,27 @@ class ProfileCarousel extends StatefulWidget {
   static const nearOffset = 188.0;
   static const farOffset = 314.0;
 
+  static const _farGap = 40.0;
+
+  /// From the center of one outer neighbor to the next.
+  static const farStep = farSize + _farGap;
+
+  /// How many steps either side of the middle fit in [width]. The steps past
+  /// the second keep a gap from the edge, for TVs that overscan.
+  static int reachFor(double width) {
+    if (!width.isFinite) return 2;
+    final room = width / 2 - farOffset - farSize / 2;
+    if (room < 0) return 1;
+    final extra = room - _farGap;
+    return extra < 0 ? 2 : 2 + extra ~/ farStep;
+  }
+
+  static double _offsetAt(int distance) => switch (distance) {
+    0 => 0.0,
+    1 => nearOffset,
+    _ => farOffset + (distance - 2) * farStep,
+  };
+
   @override
   State<ProfileCarousel> createState() => _ProfileCarouselState();
 }
@@ -242,8 +342,56 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
   FocusNode get _node => widget.focusNode ?? (_ownNode ??= FocusNode());
   bool _focused = false;
 
+  int? _hovered;
+
+  Offset _heroCenter() {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null) return Offset.zero;
+    return box.localToGlobal(
+      Offset(box.size.width / 2, _ringRoom + ProfileCarousel.heroSize / 2),
+    );
+  }
+
+  bool _canEdit(int index) =>
+      widget.onEditPicture != null &&
+      index < widget.entries.length &&
+      widget.entries[index].canEditPicture;
+
+  bool _browserMenuOff = false;
+
+  // On the web the browser menu is off only over the editable avatar, so a
+  // right click on another profile still gets it. With the pointer on no
+  // avatar it follows focus, so the menu key doesn't open both menus.
+  void _syncBrowserMenu() {
+    final selected = widget.selected;
+    final off =
+        kIsWeb &&
+        _canEdit(selected) &&
+        (_hovered == selected || (_hovered == null && _focused));
+    if (off == _browserMenuOff) return;
+    _browserMenuOff = off;
+    unawaited(
+      off
+          ? BrowserContextMenu.disableContextMenu()
+          : BrowserContextMenu.enableContextMenu(),
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncBrowserMenu();
+  }
+
+  @override
+  void didUpdateWidget(ProfileCarousel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncBrowserMenu();
+  }
+
   @override
   void dispose() {
+    if (_browserMenuOff) unawaited(BrowserContextMenu.enableContextMenu());
     _ownNode?.dispose();
     super.dispose();
   }
@@ -267,6 +415,14 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
       widget.onActivate(widget.selected);
       return KeyEventResult.handled;
     }
+    final menuKey =
+        key == LogicalKeyboardKey.contextMenu ||
+        (key == LogicalKeyboardKey.f10 &&
+            HardwareKeyboard.instance.isShiftPressed);
+    if (event is KeyDownEvent && menuKey && _canEdit(widget.selected)) {
+      widget.onEditPicture!(widget.selected, _heroCenter());
+      return KeyEventResult.handled;
+    }
     return KeyEventResult.ignored;
   }
 
@@ -282,7 +438,10 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
     return Focus(
       focusNode: _node,
       autofocus: widget.autofocus,
-      onFocusChange: (focused) => setState(() => _focused = focused),
+      onFocusChange: (focused) {
+        setState(() => _focused = focused);
+        _syncBrowserMenu();
+      },
       onKeyEvent: _onKey,
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -293,11 +452,7 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final center = constraints.maxWidth / 2;
-                final showFar =
-                    constraints.maxWidth >=
-                    2 *
-                        (ProfileCarousel.farOffset +
-                            ProfileCarousel.farSize / 2);
+                final reach = ProfileCarousel.reachFor(constraints.maxWidth);
                 // Tablets get this layout too, so it takes a swipe.
                 return _SwipeDetector(
                   behavior: HitTestBehavior.translucent,
@@ -311,7 +466,7 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
                     clipBehavior: Clip.none,
                     children: [
                       for (var i = 0; i < entries.length; i++)
-                        _slot(i, selected, center, showFar, accent, onSurface),
+                        _slot(i, selected, center, reach, accent, onSurface),
                     ],
                   ),
                 );
@@ -366,26 +521,22 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
     int index,
     int selected,
     double center,
-    bool showFar,
+    int reach,
     Color accent,
     Color onSurface,
   ) {
     final offset = index - selected;
     final distance = offset.abs();
-    final visible = distance <= 1 || (distance == 2 && showFar);
+    final visible = distance <= reach;
     final size = switch (distance) {
       0 => ProfileCarousel.heroSize,
       1 => ProfileCarousel.nearSize,
       _ => ProfileCarousel.farSize,
     };
+    // The hidden ones wait one step past the last visible one, so they slide
+    // in from just outside it.
     final dx =
-        switch (distance) {
-          0 => 0.0,
-          1 => ProfileCarousel.nearOffset,
-          2 => ProfileCarousel.farOffset,
-          _ => ProfileCarousel.farOffset + ProfileCarousel.farSize + 40,
-        } *
-        offset.sign;
+        ProfileCarousel._offsetAt(visible ? distance : reach + 1) * offset.sign;
     final opacity = !visible
         ? 0.0
         : switch (distance) {
@@ -393,6 +544,19 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
             1 => 0.55,
             _ => 0.3,
           };
+    final editable = distance == 0 && _canEdit(index);
+    // A screen reader's long press has no position, so the avatar's middle
+    // stands in.
+    void edit(Offset position) => widget.onEditPicture?.call(
+      index,
+      position == Offset.zero ? _heroCenter() : position,
+    );
+    final avatar = ProfileAvatar(
+      entry: widget.entries[index],
+      ringColor: distance == 0
+          ? (_focused ? accent : onSurface.withValues(alpha: 0.25))
+          : null,
+    );
     return AnimatedPositioned(
       key: ValueKey(index),
       duration: _slide,
@@ -408,6 +572,18 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
           ignoring: !visible,
           child: MouseRegion(
             cursor: SystemMouseCursors.click,
+            onEnter: (_) {
+              if (widget.onEditPicture != null && _hovered != index) {
+                _hovered = index;
+                _syncBrowserMenu();
+              }
+            },
+            onExit: (_) {
+              if (_hovered == index) {
+                _hovered = null;
+                _syncBrowserMenu();
+              }
+            },
             child: GestureDetector(
               onTap: () {
                 _node.requestFocus();
@@ -417,11 +593,28 @@ class _ProfileCarouselState extends State<ProfileCarousel> {
                   widget.onSelected(index);
                 }
               },
-              child: ProfileAvatar(
-                entry: widget.entries[index],
-                ringColor: distance == 0
-                    ? (_focused ? accent : onSurface.withValues(alpha: 0.25))
-                    : null,
+              onLongPressStart: editable
+                  ? (details) => edit(details.globalPosition)
+                  : null,
+              onSecondaryTapUp: editable
+                  ? (details) => edit(details.globalPosition)
+                  : null,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned.fill(child: avatar),
+                  // TV has no pointer and gets its own Choose an avatar
+                  // button instead.
+                  if (editable && !PlatformDetection.isTV)
+                    Positioned(
+                      left: 0,
+                      bottom: 0,
+                      child: _EditPictureButton(
+                        label: widget.editPictureLabel,
+                        onPressed: edit,
+                      ),
+                    ),
+                ],
               ),
             ),
           ),
@@ -517,6 +710,8 @@ class ProfileHero extends StatelessWidget {
     this.subtitle,
     this.onPrevious,
     this.onNext,
+    this.onEditPicture,
+    this.editPictureLabel = '',
   });
 
   final ProfileEntry entry;
@@ -524,8 +719,55 @@ class ProfileHero extends StatelessWidget {
   final VoidCallback? onPrevious;
   final VoidCallback? onNext;
 
+  /// Called with where to open the picture menu, from a tap or long press on
+  /// the avatar or from its camera button.
+  final ValueChanged<Offset>? onEditPicture;
+  final String editPictureLabel;
+
+  Widget _editable(Widget avatar) {
+    final onEdit = onEditPicture;
+    if (onEdit == null || !entry.canEditPicture) return avatar;
+    return Builder(
+      builder: (context) {
+        // A screen reader's tap or long press has no position.
+        void edit(Offset position) {
+          if (position == Offset.zero) {
+            final box = context.findRenderObject() as RenderBox?;
+            if (box != null) {
+              position = box.localToGlobal(box.size.center(Offset.zero));
+            }
+          }
+          onEdit(position);
+        }
+
+        return GestureDetector(
+          onTapUp: (details) => edit(details.globalPosition),
+          onLongPressStart: (details) {
+            HapticFeedback.mediumImpact();
+            edit(details.globalPosition);
+          },
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              avatar,
+              Positioned(
+                left: 0,
+                bottom: 0,
+                child: _EditPictureButton(
+                  label: editPictureLabel,
+                  onPressed: edit,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final subtitle = this.subtitle;
     final onSurface = AppColorScheme.onSurface;
     return _SwipeDetector(
       behavior: HitTestBehavior.opaque,
@@ -540,12 +782,14 @@ class ProfileHero extends StatelessWidget {
             key: ValueKey(entry.id),
             mainAxisSize: MainAxisSize.min,
             children: [
-              SizedBox.square(
-                dimension: 120,
-                child: ProfileAvatar(
-                  entry: entry,
-                  ringColor: Theme.of(context).colorScheme.primary,
-                  decodeSize: 120,
+              _editable(
+                SizedBox.square(
+                  dimension: 120,
+                  child: ProfileAvatar(
+                    entry: entry,
+                    ringColor: Theme.of(context).colorScheme.primary,
+                    decodeSize: 120,
+                  ),
                 ),
               ),
               const SizedBox(height: 22),
@@ -569,7 +813,7 @@ class ProfileHero extends StatelessWidget {
                     color: onSurface.withValues(alpha: 0.65),
                   ),
                   textAlign: TextAlign.center,
-                  child: subtitle!,
+                  child: subtitle,
                 ),
               ],
             ],

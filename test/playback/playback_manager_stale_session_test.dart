@@ -180,6 +180,7 @@ class _TestResolver extends MediaStreamResolver {
     int? subtitleStreamIndex,
     int? startTimeTicks,
     String? mediaSourceId,
+    bool pinMediaSource = false,
     bool enableDirectPlay = true,
     bool enableDirectStream = true,
     bool enableTranscoding = true,
@@ -520,6 +521,24 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 5));
     expect(service.reportedVolumes, [(42, false), (42, false)]);
+    manager.dispose();
+  });
+
+  testWidgets('a boosted level reaches the server as full volume', (
+    tester,
+  ) async {
+    final service = _TestService();
+    final manager = _manager(_TestBackend(), _TestResolver(), service);
+    await manager.playItems(<dynamic>[
+      {'Id': 'volume', 'Type': 'Movie'},
+    ]);
+    manager.reportVolumeState(
+      volume: 150,
+      isMuted: false,
+      reportImmediately: true,
+    );
+    expect(manager.volume, 150);
+    expect(service.reportedVolumes, [(100, false)]);
     manager.dispose();
   });
 
